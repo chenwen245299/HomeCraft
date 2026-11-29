@@ -64,6 +64,10 @@ pub struct State {
     pub status: String,
     pub readings: Vec<Reading>,
     pub harness_devices: Vec<crate::harness::DeviceUsage>,
+    /// This Mac's own DeepSeek Harness counts, as the icloud-sync plugin records them.
+    pub harness_meter: Vec<crate::harness::meter::Device>,
+    /// Whether Harness totals already come from every Mac's plugin counts.
+    pub harness_switch: crate::harness::meter::Switch,
     pub synced: Option<i64>,
     pub logs: Vec<String>,
     pub bound_name: String,
@@ -111,6 +115,8 @@ impl Default for State {
             status: "等待扫描墨水屏".into(),
             readings: vec![],
             harness_devices: vec![],
+            harness_meter: vec![],
+            harness_switch: Default::default(),
             synced: None,
             logs: vec![],
             bound_name: String::new(),
@@ -165,8 +171,14 @@ pub type Shared = Arc<Mutex<State>>;
 pub struct Events {
     pub state: Shared,
     pub view_changed: std::sync::mpsc::SyncSender<()>,
+    /// Resolved once per state change by the view worker. Periodic BLE passes read final
+    /// values here instead of re-resolving every Mac's call history each second.
+    pub view: crate::view_state::Published,
 }
 impl Events {
+    pub fn resolved(&self) -> Arc<State> {
+        self.view.lock().map(|s| Arc::clone(&s)).unwrap_or_default()
+    }
     fn feedback(&self, message: impl Into<String>, busy: bool, error: bool) {
         self.update(|s| s.feedback = Some(crate::feedback::Feedback::new(message, busy, error)));
     }
@@ -190,6 +202,48 @@ impl Events {
         });
     }
 }
+/// Compare complete days of the plugin's counts with the call records and switch once they
+/// agree (harness::meter). Cheap unless a newly complete day is due: then once per day.
+fn harness_switch(root: &Path, events: &Events) {
+    let Some((mut switch, ledgers, mut sources, local)) = events.state.lock().ok().and_then(|s| {
+        (!s.harness_switch.active()).then(|| {
+            (
+                s.harness_switch.clone(),
+                s.harness_devices
+                    .iter()
+                    .filter_map(|d| d.ledger.clone().map(|l| (d.id.clone(), l)))
+                    .collect::<Vec<_>>(),
+                s.cloud_data.meters.clone(),
+                s.harness_meter.clone(),
+            )
+        })
+    }) else {
+        return;
+    };
+    let Ok(origin) = crate::harness::Origin::local(root) else {
+        return;
+    };
+    let now = chrono::Utc::now() + chrono::Duration::hours(8);
+    if !local.is_empty() {
+        sources.insert(
+            origin.id.clone(),
+            crate::harness::meter::Source {
+                version: 1,
+                origin,
+                at: now.timestamp() - 8 * 3600,
+                devices: local,
+            },
+        );
+    }
+    if switch.version == 0 {
+        switch.version = 1;
+    }
+    if crate::harness::meter::evaluate(now.date_naive(), &ledgers, &sources, &mut switch)
+        && crate::harness::meter::save(root, &switch).is_ok()
+    {
+        events.update(|s| s.harness_switch = switch);
+    }
+}
 async fn adapter() -> Result<Adapter> {
     Manager::new()
         .await?
@@ -198,6 +252,20 @@ async fn adapter() -> Result<Adapter> {
         .into_iter()
         .next()
         .ok_or_else(|| anyhow::anyhow!("未找到蓝牙适配器；请在系统设置开启蓝牙并允许本 App 访问。"))
+}
+/// Background display sessions share one central, kept apart from the scan's own adapter so
+/// their retrieved cache entries never appear as advertising devices. btleplug starts a
+/// thread with its own CBCentralManager for every adapter and never stops it; a new adapter
+/// per reconnect attempt left one more behind every minute while a display was away.
+static FLEET_ADAPTER: tokio::sync::Mutex<Option<Adapter>> = tokio::sync::Mutex::const_new(None);
+async fn fleet_adapter() -> Result<Adapter> {
+    let mut shared = FLEET_ADAPTER.lock().await;
+    if let Some(adapter) = shared.as_ref() {
+        return Ok(adapter.clone());
+    }
+    let adapter = adapter().await?;
+    *shared = Some(adapter.clone());
+    Ok(adapter)
 }
 async fn scan(
     adapter: &Adapter,
@@ -854,6 +922,7 @@ pub async fn worker(
             .refresh;
     let mut schedule = crate::refresh::Schedule::new(settings, Instant::now());
     let mut needs_sync = false;
+    let mut device_cache: Option<(Instant, Vec<crate::harness::DeviceUsage>)> = None;
     // Packets last sent to the controlled display; iCloud updates from other Macs resend.
     let mut sent_revision: Option<Vec<u8>> = None;
     let mut manual_usage = false;
@@ -863,9 +932,11 @@ pub async fn worker(
     let mut request_usage_display = false;
     let mut pending_usage_display = false;
     let mut pending_control: Option<(crate::device::Action, u32, Instant)> = None;
+    let switch = crate::harness::meter::load(&root);
     events.update(|s| {
         s.refresh = settings;
         s.next_read = schedule.next_unix(Instant::now(), usage::now());
+        s.harness_switch = switch;
     });
     let mut last_ping = Instant::now();
     let mut last_device = Instant::now() - Duration::from_secs(crate::device::TELEMETRY_SECONDS);
@@ -883,24 +954,44 @@ pub async fn worker(
             match query_task.take().unwrap().await {
                 Ok(QueryResult::All(readings)) => {
                     schedule.finish(Instant::now());
+                    let mut devices = None;
+                    // The plugin's file for this Mac: a few kilobytes, parsed only when changed.
+                    let meter = crate::harness::meter::local_dir()
+                        .map(|dir| crate::harness::meter::read_local(&dir))
+                        .unwrap_or_default();
                     events.update(|s| {
+                        s.harness_meter = meter;
                         let local = readings
                             .iter()
-                            .find(|r| r.packet.p == crate::harness::PROVIDER);
+                            .find(|r| r.packet.p == crate::harness::PROVIDER)
+                            .filter(|r| !r.tokens.metered);
                         if let Some(local) = local {
                             s.harness_devices =
                                 crate::harness::effective(local, &s.harness_devices)
                                     .tokens
                                     .devices;
-                            if crate::harness::save_devices(&root, &s.harness_devices).is_err() {
-                                s.device_notice = "电脑统计缓存未保存".into();
-                            }
+                            devices = Some(s.harness_devices.clone());
                         }
                         s.readings = readings;
                         s.last_read = Some(usage::now());
                         s.next_read = schedule.next_unix(Instant::now(), usage::now());
                         s.refreshing_usage = false;
                     });
+                    // Tens of megabytes of call records: written outside the state lock and,
+                    // between periodic saves, only when more than the read times changed.
+                    if let Some(devices) = devices
+                        && device_cache.as_ref().is_none_or(|(at, old)| {
+                            at.elapsed() >= Duration::from_secs(600)
+                                || !crate::harness::same_except_time(old, &devices)
+                        })
+                    {
+                        if crate::harness::save_devices(&root, &devices).is_err() {
+                            events.update(|s| s.device_notice = "电脑统计缓存未保存".into());
+                        } else {
+                            device_cache = Some((Instant::now(), devices));
+                        }
+                    }
+                    harness_switch(&root, &events);
                     needs_sync = true;
                     if manual_usage && link.is_none() {
                         manual_usage = false;
@@ -1587,11 +1678,13 @@ pub async fn worker(
         }
         if link.is_none() {
             sent_revision = None;
-        } else if let Ok(s) = events.state.lock() {
-            let merged = crate::hub::readings(&s);
+        } else {
+            // Change detection only; the send below still resolves the live state.
+            let view = events.resolved();
             let revision =
-                serde_json::to_vec(&merged.iter().map(|r| &r.packet).collect::<Vec<_>>()).ok();
-            if !merged.is_empty() && revision != sent_revision {
+                serde_json::to_vec(&view.readings.iter().map(|r| &r.packet).collect::<Vec<_>>())
+                    .ok();
+            if !view.readings.is_empty() && revision != sent_revision {
                 needs_sync = true;
                 sent_revision = revision;
             }
@@ -1611,9 +1704,7 @@ pub async fn worker(
                     .unwrap_or_default();
                 l.sync_extras(&todos, poem.as_ref()).await?;
                 let totals =
-                    events.state.lock().ok().and_then(|s| {
-                        crate::home::model::totals_wire(&s, crate::home::model::day())
-                    });
+                    crate::home::model::totals_wire(&events.resolved(), crate::home::model::day());
                 l.sync_totals(totals).await?;
                 let places = events.state.lock().ok().and_then(|s| {
                     active_id
@@ -1793,6 +1884,12 @@ pub async fn worker(
                             .unwrap_or_else(|| reading.clone());
                         sequence = Some(l.send_reading(&effective).await?);
                         sent = true;
+                    }
+                    if !r.is_empty() {
+                        // The resolved view reaches the same values shortly; do not resend them.
+                        sent_revision =
+                            serde_json::to_vec(&r.iter().map(|r| &r.packet).collect::<Vec<_>>())
+                                .ok();
                     }
                     needs_sync = false;
                     last_ping = Instant::now();

@@ -4,7 +4,10 @@ use anyhow::{Result, ensure};
 use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex, OnceLock},
+};
 
 const MAX_CALLS: usize = 100_000;
 
@@ -74,6 +77,92 @@ impl Call {
     }
 }
 
+/// Call records shared read-only by state and presentation snapshots. The ledger checks
+/// derived only from these records are kept beside them: tens of thousands of calls were
+/// otherwise revalidated on every window update, BLE pass and merge. Any mutable access
+/// (only `Arc::make_mut` on an unshared copy) clears them. Serialized as the plain array.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Calls {
+    list: Vec<Call>,
+    #[serde(skip)]
+    memo: Memo,
+}
+#[derive(Debug, Default)]
+struct Memo {
+    /// `Ledger::valid` for one (day, version); the records alone do not decide it.
+    valid: Mutex<Option<(i64, u8, bool)>>,
+    /// Whether a conflict-free union of two copies reproduces the ledger, for one (day, version).
+    reproduced: Mutex<Option<(i64, u8, bool)>>,
+    /// Per-date totals; independent of the ledger's day, version and conflict flag.
+    days: OnceLock<std::result::Result<BTreeMap<NaiveDate, Day>, String>>,
+    /// Recent `merge` results with other record sets, most recent last.
+    merged: Mutex<Vec<Merged>>,
+    /// Recent `periods` results that start with this ledger, most recent last.
+    periods: Mutex<Vec<Totals>>,
+}
+/// One remembered `merge`. Only weak references: an entry never keeps records alive. A weak
+/// reference also keeps its allocation from being reused, so pointer identity stays exact.
+#[derive(Debug)]
+struct Merged {
+    other: std::sync::Weak<Calls>,
+    /// (day, version, conflict) of this ledger and of the other one.
+    inputs: [(i64, u8, bool); 2],
+    result: std::sync::Weak<Calls>,
+    shape: (i64, u8, bool),
+}
+const MERGES: usize = 4;
+impl Clone for Calls {
+    fn clone(&self) -> Self {
+        self.list.clone().into()
+    }
+}
+impl PartialEq for Calls {
+    fn eq(&self, other: &Self) -> bool {
+        self.list == other.list
+    }
+}
+impl Eq for Calls {}
+impl From<Vec<Call>> for Calls {
+    fn from(list: Vec<Call>) -> Self {
+        Self {
+            list,
+            memo: Memo::default(),
+        }
+    }
+}
+impl FromIterator<Call> for Calls {
+    fn from_iter<I: IntoIterator<Item = Call>>(iter: I) -> Self {
+        iter.into_iter().collect::<Vec<_>>().into()
+    }
+}
+impl std::ops::Deref for Calls {
+    type Target = Vec<Call>;
+    fn deref(&self) -> &Vec<Call> {
+        &self.list
+    }
+}
+impl std::ops::DerefMut for Calls {
+    fn deref_mut(&mut self) -> &mut Vec<Call> {
+        self.memo = Memo::default();
+        &mut self.list
+    }
+}
+impl<'a> IntoIterator for &'a Calls {
+    type Item = &'a Call;
+    type IntoIter = std::slice::Iter<'a, Call>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.list.iter()
+    }
+}
+impl<'a> IntoIterator for &'a mut Calls {
+    type Item = &'a mut Call;
+    type IntoIter = std::slice::IterMut<'a, Call>;
+    fn into_iter(self) -> Self::IntoIter {
+        std::ops::DerefMut::deref_mut(self).iter_mut()
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Ledger {
@@ -81,7 +170,7 @@ pub struct Ledger {
     pub day: i64,
     // Immutable between imports: state and presentation snapshots share the records.
     // Serde retains the existing JSON array without changing the file schema.
-    pub calls: Arc<Vec<Call>>,
+    pub calls: Arc<Calls>,
     /// Conflicting equal revisions cannot be resolved by upload time or token magnitude.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub conflict: bool,
@@ -99,12 +188,65 @@ pub(super) fn first(day: NaiveDate) -> NaiveDate {
 }
 /// A disagreement only invalidates periods whose membership or counters differ.
 /// Keep the original observations intact; never invent a canonical billing date.
+#[derive(Clone, Copy, Debug)]
 pub(super) struct Periods {
     pub values: [Option<Day>; 3],
     pub disputed: [bool; 3],
 }
+/// One remembered `periods` result, stored with its first ledger. Weak references only.
+#[derive(Debug)]
+struct Totals {
+    today: NaiveDate,
+    /// Every ledger in order: its records and (day, version, conflict).
+    inputs: Vec<(std::sync::Weak<Calls>, (i64, u8, bool))>,
+    result: std::result::Result<Periods, String>,
+}
 impl Ledger {
+    /// A pure function of the day and the ledgers, repeated on every window update while
+    /// the records stand; recent results are kept with the first ledger's records.
     pub(super) fn periods<'a>(
+        today: NaiveDate,
+        ledgers: impl IntoIterator<Item = &'a Self>,
+    ) -> Result<Periods> {
+        let ledgers = ledgers.into_iter().collect::<Vec<_>>();
+        let Some(first) = ledgers.first() else {
+            return Self::periods_uncached(today, ledgers);
+        };
+        let same = |t: &Totals| {
+            t.today == today
+                && t.inputs.len() == ledgers.len()
+                && t.inputs.iter().zip(&ledgers).all(|((calls, flags), l)| {
+                    std::ptr::eq(calls.as_ptr(), Arc::as_ptr(&l.calls))
+                        && *flags == (l.day, l.version, l.conflict)
+                })
+        };
+        let memo = &first.calls.memo.periods;
+        if let Some(hit) = memo
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .rev()
+            .find(|t| same(t))
+        {
+            return hit.result.clone().map_err(anyhow::Error::msg);
+        }
+        let result = Self::periods_uncached(today, ledgers.iter().copied());
+        let mut memo = memo.lock().unwrap_or_else(|e| e.into_inner());
+        memo.retain(|t| t.inputs.iter().all(|(calls, _)| calls.strong_count() > 0));
+        if memo.len() >= MERGES {
+            memo.remove(0);
+        }
+        memo.push(Totals {
+            today,
+            inputs: ledgers
+                .iter()
+                .map(|l| (Arc::downgrade(&l.calls), (l.day, l.version, l.conflict)))
+                .collect(),
+            result: result.as_ref().map(|p| *p).map_err(|e| e.to_string()),
+        });
+        result
+    }
+    fn periods_uncached<'a>(
         today: NaiveDate,
         ledgers: impl IntoIterator<Item = &'a Self>,
     ) -> Result<Periods> {
@@ -273,6 +415,18 @@ impl Ledger {
         Ok(())
     }
     pub fn valid(&self) -> bool {
+        let key = (self.day, self.version);
+        let memo = &self.calls.memo.valid;
+        if let Some((day, version, valid)) = *memo.lock().unwrap_or_else(|e| e.into_inner())
+            && (day, version) == key
+        {
+            return valid;
+        }
+        let valid = self.check();
+        *memo.lock().unwrap_or_else(|e| e.into_inner()) = Some((key.0, key.1, valid));
+        valid
+    }
+    fn check(&self) -> bool {
         let Some(day) = date(self.day) else {
             return false;
         };
@@ -319,19 +473,26 @@ impl Ledger {
             self.valid() && !self.conflict && !self.ambiguous(),
             "Harness 调用明细冲突或无效，等待核对"
         );
-        let mut days = BTreeMap::<NaiveDate, Day>::new();
-        for call in self.calls.iter() {
-            days.entry(call.date().unwrap())
-                .or_default()
-                .add(call.day())?;
-        }
-        ensure!(
-            days.values()
-                .try_fold(0u64, |sum, d| sum.checked_add(d.total()))
-                .is_some_and(|n| n <= LIMIT / 8),
-            "Harness 调用汇总越界"
-        );
-        Ok(days)
+        // Valid records all carry a date, so the totals depend on the records alone.
+        let days = self.calls.memo.days.get_or_init(|| {
+            (|| {
+                let mut days = BTreeMap::<NaiveDate, Day>::new();
+                for call in self.calls.iter() {
+                    days.entry(call.date().unwrap())
+                        .or_default()
+                        .add(call.day())?;
+                }
+                ensure!(
+                    days.values()
+                        .try_fold(0u64, |sum, d| sum.checked_add(d.total()))
+                        .is_some_and(|n| n <= LIMIT / 8),
+                    "Harness 调用汇总越界"
+                );
+                Ok(days)
+            })()
+            .map_err(|e: anyhow::Error| e.to_string())
+        });
+        days.clone().map_err(anyhow::Error::msg)
     }
     pub(super) fn union<'a>(
         day: NaiveDate,
@@ -347,7 +508,54 @@ impl Ledger {
         }
         Self::new(day, calls)
     }
+    /// A pure function of both ledgers. The same two record sets meet again on every window
+    /// update (state, cache and iCloud copies), so recent results are reused while alive.
     pub(super) fn merge(&self, other: &Self) -> Self {
+        let inputs = [
+            (self.day, self.version, self.conflict),
+            (other.day, other.version, other.conflict),
+        ];
+        let memo = &self.calls.memo.merged;
+        let hit = memo
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .rev()
+            .find(|m| {
+                m.inputs == inputs && std::ptr::eq(m.other.as_ptr(), Arc::as_ptr(&other.calls))
+            })
+            .and_then(|m| {
+                let (day, version, conflict) = m.shape;
+                m.result.upgrade().map(|calls| Self {
+                    version,
+                    day,
+                    calls,
+                    conflict,
+                })
+            });
+        if let Some(hit) = hit {
+            return hit;
+        }
+        let result = self.merge_uncached(other);
+        let mut memo = memo.lock().unwrap_or_else(|e| e.into_inner());
+        memo.retain(|m| m.result.strong_count() > 0);
+        if memo.len() >= MERGES {
+            memo.remove(0);
+        }
+        memo.push(Merged {
+            other: Arc::downgrade(&other.calls),
+            inputs,
+            result: Arc::downgrade(&result.calls),
+            shape: (result.day, result.version, result.conflict),
+        });
+        result
+    }
+    fn merge_uncached(&self, other: &Self) -> Self {
+        // Copies of one observation meet on every pass (state, cache, iCloud). Rebuilding
+        // identical records is skipped only where the rebuild was verified to return them.
+        if self == other && !self.conflict && self.reproduced_by_union() {
+            return self.clone();
+        }
         let day = date(self.day.max(other.day)).unwrap();
         Self::union(day, [self, other]).unwrap_or_else(|_| {
             let mut result = if self.day >= other.day {
@@ -358,6 +566,21 @@ impl Ledger {
             result.conflict = true;
             result
         })
+    }
+    /// Whether `union` of two copies of this ledger yields exactly this ledger. Computed once
+    /// per record set and (day, version) by actually running that union.
+    fn reproduced_by_union(&self) -> bool {
+        let key = (self.day, self.version);
+        let memo = &self.calls.memo.reproduced;
+        if let Some((day, version, same)) = *memo.lock().unwrap_or_else(|e| e.into_inner())
+            && (day, version) == key
+        {
+            return same;
+        }
+        let same = date(self.day)
+            .is_some_and(|day| Self::union(day, [self, self]).is_ok_and(|r| r == *self));
+        *memo.lock().unwrap_or_else(|e| e.into_inner()) = Some((key.0, key.1, same));
+        same
     }
 }
 
@@ -433,7 +656,7 @@ mod tests {
         let c = Ledger::new(day(20261021), [third]).unwrap();
         let ab = Ledger::union(day(20261021), [&a, &b]).unwrap();
         let bc = Ledger::union(day(20261021), [&b, &c]).unwrap();
-        assert_eq!(*ab.calls, vec![original]);
+        assert_eq!(**ab.calls, vec![original]);
         assert_eq!(ab.days().unwrap()[&day(20261021)].total(), 110);
         assert_eq!(ab, Ledger::union(day(20261021), [&b, &a, &b]).unwrap());
         assert_eq!(
@@ -581,6 +804,119 @@ mod tests {
         let mut value = serde_json::to_value(&ledger).unwrap();
         value["calls"][0]["tokens"][0] = serde_json::json!(-1);
         assert!(serde_json::from_value::<Ledger>(value).is_err());
+    }
+    #[test]
+    fn cached_checks_follow_the_records_day_and_version() {
+        let ledger = Ledger::new(day(20261021), [call("cached", 20261021, 0, 100)]).unwrap();
+        assert!(ledger.valid());
+        assert_eq!(ledger.days().unwrap()[&day(20261021)].input, 100);
+        let mut copy = ledger.clone();
+        Arc::make_mut(&mut copy.calls)[0].tokens[0] = 300;
+        assert_eq!(copy.days().unwrap()[&day(20261021)].input, 300);
+        assert_eq!(ledger.days().unwrap()[&day(20261021)].input, 100);
+        Arc::make_mut(&mut copy.calls)[0].key = "not-a-key".into();
+        assert!(!copy.valid() && copy.days().is_err());
+        assert!(ledger.valid());
+        // Shared records checked against another day or version are checked again.
+        let mut earlier = ledger.clone();
+        earlier.day = 20261020;
+        assert!(Arc::ptr_eq(&earlier.calls, &ledger.calls));
+        assert!(!earlier.valid());
+        let mut unknown = ledger.clone();
+        unknown.version = 4;
+        assert!(!unknown.valid() && ledger.valid());
+    }
+    #[test]
+    fn remembered_merges_follow_both_record_sets_and_flags() {
+        let a = Ledger::new(day(20261021), [call("a", 20261021, 0, 100)]).unwrap();
+        let b = Ledger::new(day(20261021), [call("b", 20261021, 0, 7)]).unwrap();
+        let union = |x: &Ledger, y: &Ledger| Ledger::union(day(20261021), [x, y]).unwrap();
+        let first = a.merge(&b);
+        let again = a.merge(&b);
+        assert_eq!(first, union(&a, &b));
+        assert!(Arc::ptr_eq(&first.calls, &again.calls));
+        // Equal records in another allocation are merged afresh, with the same result.
+        let copy: Ledger = serde_json::from_value(serde_json::to_value(&b).unwrap()).unwrap();
+        assert_eq!(a.merge(&copy), first);
+        drop((first, again));
+        assert_eq!(a.merge(&b), union(&a, &b));
+        let mut changed = b.clone();
+        Arc::make_mut(&mut changed.calls)[0].tokens[0] = 9;
+        assert_eq!(a.merge(&changed), union(&a, &changed));
+        assert_eq!(a.merge(&b), union(&a, &b));
+        let mut conflicted = b.clone();
+        conflicted.conflict = true;
+        let flagged = a.merge(&conflicted);
+        assert!(flagged.conflict);
+        assert_eq!(flagged.calls, a.calls);
+        assert!(!a.merge(&b).conflict);
+    }
+    #[test]
+    fn remembered_period_totals_follow_the_day_and_every_ledger() {
+        let a = Ledger::new(day(20261021), [call("a", 20261021, 0, 100)]).unwrap();
+        let b = Ledger::new(day(20261021), [call("b", 20261020, 0, 7)]).unwrap();
+        let check = |today: i64, ledgers: &[&Ledger]| {
+            let cached = Ledger::periods(day(today), ledgers.iter().copied());
+            let fresh = Ledger::periods_uncached(day(today), ledgers.iter().copied());
+            match (cached, fresh) {
+                (Ok(c), Ok(f)) => assert_eq!(
+                    (c.values, c.disputed),
+                    (f.values, f.disputed),
+                    "{today} {ledgers:?}"
+                ),
+                (Err(c), Err(f)) => assert_eq!(c.to_string(), f.to_string()),
+                _ => panic!("cached and fresh period totals disagree"),
+            }
+        };
+        for _ in 0..2 {
+            check(20261021, &[&a, &b]);
+            check(20261022, &[&a, &b]);
+            check(20261021, &[&b, &a]);
+            check(20261021, &[&a]);
+        }
+        let mut changed = b.clone();
+        Arc::make_mut(&mut changed.calls)[0].tokens[0] = 70;
+        check(20261021, &[&a, &changed]);
+        let mut conflicted = b.clone();
+        conflicted.conflict = true;
+        check(20261021, &[&a, &conflicted]);
+        check(20261021, &[&a, &b]);
+    }
+    #[test]
+    fn merging_identical_copies_equals_the_union_it_replaces() {
+        let expected = |x: &Ledger| {
+            Ledger::union(day(x.day), [x, x]).unwrap_or_else(|_| {
+                let mut r = x.clone();
+                r.conflict = true;
+                r
+            })
+        };
+        let plain = Ledger::new(day(20261021), [call("plain", 20261021, 0, 100)]).unwrap();
+        let mut spans = call("span", 20261020, 0, 50);
+        spans.through = Some(spans.at + 30 * 60 * 60 * 1000);
+        let spanning = Ledger::new(day(20261021), [spans.clone()]).unwrap();
+        // Hand-built copies a rebuild would normalize: a higher version than needed and a
+        // span ending on its own start day.
+        let mut upgraded = plain.clone();
+        upgraded.version = 3;
+        let mut same_day = spans;
+        same_day.through = Some(same_day.at + 60 * 1000);
+        let unnormalized = Ledger {
+            version: 2,
+            day: 20261021,
+            calls: Arc::new(vec![same_day].into()),
+            conflict: false,
+        };
+        let mut conflicted = plain.clone();
+        conflicted.conflict = true;
+        for x in [plain, spanning, upgraded, unnormalized, conflicted] {
+            assert_eq!(x.merge(&x.clone()), expected(&x), "{x:?}");
+            // A second, separately built copy of the same records.
+            let copy: Ledger = serde_json::from_value(serde_json::to_value(&x).unwrap()).unwrap();
+            assert!(!Arc::ptr_eq(&x.calls, &copy.calls));
+            assert_eq!(x.merge(&copy), expected(&x), "{x:?}");
+            assert_eq!(copy.merge(&x), expected(&x), "{x:?}");
+        }
     }
     #[test]
     fn snapshot_clones_share_records_without_changing_serialization_or_the_original() {

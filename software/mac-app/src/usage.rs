@@ -224,6 +224,10 @@ impl Packet {
 }
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 pub struct TokenStats {
+    /// A DeepSeek Harness total summed from each Mac's own plugin counts: final, carries no
+    /// call records and is never resolved again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub metered: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<crate::account::Identity>,
     #[serde(default)]

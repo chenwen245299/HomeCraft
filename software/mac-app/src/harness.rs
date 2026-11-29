@@ -15,6 +15,7 @@ use std::{
 };
 
 pub(super) mod ledger;
+pub mod meter;
 use ledger::Call;
 pub use ledger::Ledger;
 
@@ -131,7 +132,8 @@ fn effective_inner(
     today: NaiveDate,
     device_views: bool,
 ) -> Reading {
-    if local.packet.p != PROVIDER {
+    // A total resolved from the plugin's per-Mac counts is final: no call records apply.
+    if local.packet.p != PROVIDER || local.tokens.metered {
         return local.clone();
     }
     let mut devices = merge_devices(devices, &local.tokens.devices);
@@ -357,6 +359,16 @@ pub fn load_devices(root: &Path) -> Vec<DeviceUsage> {
             .filter(|d| !migrating || !d.ledger.as_ref().is_some_and(|l| l.conflict))
             .collect::<Vec<_>>(),
     )
+}
+/// Whether two device lists differ at most in their read times.
+pub fn same_except_time(a: &[DeviceUsage], b: &[DeviceUsage]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(a, b)| {
+            DeviceUsage {
+                t: b.t,
+                ..a.clone()
+            } == *b
+        })
 }
 pub fn save_devices(root: &Path, devices: &[DeviceUsage]) -> Result<()> {
     use std::io::Write;
@@ -994,6 +1006,10 @@ pub async fn collect(root: &Path) -> Reading {
         let sessions = std::env::var_os("HOMECRAFT_HARNESS_SESSIONS")
             .map(PathBuf::from)
             .or_else(|| home.map(|h| PathBuf::from(h).join(".dsh/sessions")));
+        // Once switched to the plugin's counts, the logs are not read at all.
+        if meter::active(&root) {
+            return meter::placeholder();
+        }
         let mut result = usage::empty(PROVIDER, 0, "尚无本机 Harness 记录");
         result.packet.n = Some(NAME.into());
         let Some(sessions) = sessions.filter(|s| s.is_dir()) else {
@@ -1168,6 +1184,44 @@ mod tests {
             [Some(0); 3]
         );
         fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn once_switched_the_logs_are_not_read() {
+        let root =
+            std::env::temp_dir().join(format!("homecraft-switch-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir(&root).unwrap();
+        meter::save(
+            &root,
+            &meter::Switch {
+                version: 1,
+                day: 20261202,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let r = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(collect(&root));
+        assert!(r.tokens.metered && r.tokens.harness_ledger.is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn device_lists_differing_only_in_read_time_need_no_new_cache_write() {
+        let device = DeviceUsage::from_reading(&test_reading("1111111111111111", 100)).unwrap();
+        let mut later = device.clone();
+        later.t += 30;
+        assert!(same_except_time(
+            std::slice::from_ref(&device),
+            &[later.clone()]
+        ));
+        let other = DeviceUsage::from_reading(&test_reading("1111111111111111", 101)).unwrap();
+        assert!(!same_except_time(std::slice::from_ref(&device), &[other]));
+        assert!(!same_except_time(
+            std::slice::from_ref(&device),
+            &[later.clone(), later]
+        ));
+        assert!(same_except_time(&[], &[]));
     }
     #[test]
     fn atomic_log_replacement_invalidates_cache_even_with_preserved_length_and_mtime() {

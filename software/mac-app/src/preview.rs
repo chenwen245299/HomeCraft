@@ -410,33 +410,34 @@ pub async fn render(directory: &Path) -> Result<()> {
                                 version: 1,
                                 day,
                                 conflict: false,
-                                calls: vec![
-                                    crate::harness::ledger::Call {
-                                        through: None,
-                                        usage_time: false,
-                                        retain_day: None,
-                                        key: "1".repeat(64),
-                                        at: observed_at,
-                                        revision: 1,
-                                        settled: true,
-                                        tokens: [3_000_000, 0, 2_000_000],
-                                    },
-                                    crate::harness::ledger::Call {
-                                        through: None,
-                                        usage_time: false,
-                                        retain_day: None,
-                                        key: unique.repeat(64),
-                                        at: observed_at,
-                                        revision: 1,
-                                        settled: true,
-                                        tokens: [
-                                            (input - 3_000_000) as u64,
-                                            output as u64,
-                                            (cached - 2_000_000) as u64,
-                                        ],
-                                    },
-                                ]
-                                .into(),
+                                calls: std::sync::Arc::new(crate::harness::ledger::Calls::from(
+                                    vec![
+                                        crate::harness::ledger::Call {
+                                            through: None,
+                                            usage_time: false,
+                                            retain_day: None,
+                                            key: "1".repeat(64),
+                                            at: observed_at,
+                                            revision: 1,
+                                            settled: true,
+                                            tokens: [3_000_000, 0, 2_000_000],
+                                        },
+                                        crate::harness::ledger::Call {
+                                            through: None,
+                                            usage_time: false,
+                                            retain_day: None,
+                                            key: unique.repeat(64),
+                                            at: observed_at,
+                                            revision: 1,
+                                            settled: true,
+                                            tokens: [
+                                                (input - 3_000_000) as u64,
+                                                output as u64,
+                                                (cached - 2_000_000) as u64,
+                                            ],
+                                        },
+                                    ],
+                                )),
                             }),
                         };
                     state.harness_devices = vec![

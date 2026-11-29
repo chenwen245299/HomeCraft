@@ -6,8 +6,10 @@ use std::{
     time::Duration,
 };
 
+/// The latest resolved snapshot, shared with background loops that only need final values.
+pub type Published = Arc<Mutex<Arc<State>>>;
 pub struct Cache {
-    published: Arc<Mutex<Arc<State>>>,
+    published: Published,
     changed: mpsc::SyncSender<()>,
 }
 impl Cache {
@@ -60,6 +62,9 @@ impl Cache {
     }
     pub fn notifier(&self) -> mpsc::SyncSender<()> {
         self.changed.clone()
+    }
+    pub fn published(&self) -> Published {
+        self.published.clone()
     }
     pub fn invalidate(&self) {
         let _ = self.changed.try_send(());
@@ -144,6 +149,7 @@ mod tests {
         let events = crate::backend::Events {
             state: raw.clone(),
             view_changed: cache.notifier(),
+            view: cache.published(),
         };
         events.update(|s| {
             s.readings = vec![crate::harness::test_reading("1111111111111111", 100)];

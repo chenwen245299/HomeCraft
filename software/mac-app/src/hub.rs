@@ -94,14 +94,65 @@ pub fn readings_in(
             out.push(argus);
         }
     }
+    if state.harness_switch.active() {
+        // Every Mac's own plugin counts plus the frozen earlier days: final as they are.
+        let today = (chrono::Utc::now() + chrono::Duration::hours(8)).date_naive();
+        let own = state.cloud.origin.as_ref().map(|id| {
+            catalog
+                .snapshots
+                .iter()
+                .find(|s| &s.origin.id == id)
+                .map(|s| s.origin.clone())
+                .unwrap_or_else(|| harness::Origin {
+                    id: id.clone(),
+                    name: "This Mac".into(),
+                })
+        });
+        let resolved = own
+            .ok_or_else(|| anyhow::anyhow!("本机同步身份尚未就绪"))
+            .and_then(|own| {
+                harness::meter::resolve(
+                    today,
+                    &state.harness_switch,
+                    &own,
+                    &state.harness_meter,
+                    &catalog.meters,
+                )
+            })
+            .unwrap_or_else(|e| {
+                let mut r = usage::empty(harness::PROVIDER, 6, &e.to_string());
+                r.packet.n = Some(harness::NAME.into());
+                r.tokens.metered = true;
+                r
+            });
+        out.retain(|r| r.packet.p != harness::PROVIDER);
+        out.push(resolved);
+        return (out, vec![]);
+    }
     let devices = harness::merge_devices(&state.harness_devices, &catalog.harness());
     if !devices.is_empty() && !out.iter().any(|r| r.packet.p == harness::PROVIDER) {
         out.push(usage::empty(harness::PROVIDER, 0, "已同步的 Harness 记录"));
     }
-    let readings = out
+    let mut readings: Vec<Reading> = out
         .into_iter()
         .map(|r| harness::effective(&r, &devices))
         .collect();
+    // Before the switch: show how the plugin's counts compared on the latest complete day.
+    if let Some((day, check)) = state.harness_switch.checked.last_key_value()
+        && let Some(r) = readings
+            .iter_mut()
+            .find(|r| r.packet.p == harness::PROVIDER)
+    {
+        r.tokens.note.push_str(&format!(
+            "；插件计量核对 {}：{}",
+            day % 10000,
+            if check.ok {
+                "一致"
+            } else {
+                "不一致，继续使用调用明细"
+            }
+        ));
+    }
     (readings, devices)
 }
 
@@ -159,6 +210,70 @@ mod tests {
         first.cloud_data = c.clone();
         second.cloud_data = c;
         (first, second)
+    }
+    #[test]
+    fn after_the_switch_the_plugin_totals_are_final_and_call_records_do_not_apply() {
+        use harness::meter::{Device, Source, Switch};
+        let today = (chrono::Utc::now() + chrono::Duration::hours(8)).date_naive();
+        let id = |d: chrono::NaiveDate| {
+            use chrono::Datelike;
+            i64::from(d.year()) * 10000 + i64::from(d.month()) * 100 + i64::from(d.day())
+        };
+        let a = origin("1111111111111111");
+        let b = origin("2222222222222222");
+        let mut state = State {
+            readings: vec![harness::meter::placeholder()],
+            // Old call records still in state and cache must not replace the final total.
+            harness_devices: vec![
+                harness::DeviceUsage::from_reading(&harness::test_reading(&a.id, 999)).unwrap(),
+            ],
+            harness_meter: vec![Device {
+                device: "000000000000000a".into(),
+                since: usage::now() * 1000 - 3 * 86_400_000,
+                days: [(id(today), [20, 2, 10, 2])].into_iter().collect(),
+            }],
+            harness_switch: Switch {
+                version: 1,
+                day: id(today),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        state.cloud.origin = Some(a.id.clone());
+        state.cloud_data.meters.insert(
+            b.id.clone(),
+            Source {
+                version: 1,
+                origin: b.clone(),
+                at: usage::now(),
+                devices: vec![Device {
+                    device: "000000000000000b".into(),
+                    since: usage::now() * 1000 - 3 * 86_400_000,
+                    days: [(id(today), [3, 1, 0, 1])].into_iter().collect(),
+                }],
+            },
+        );
+        let (readings, devices) = readings_in(&state, &catalog(&state));
+        assert!(devices.is_empty());
+        let h = readings
+            .iter()
+            .find(|r| r.packet.p == harness::PROVIDER)
+            .unwrap();
+        assert!(h.tokens.metered && h.packet.o.is_none());
+        assert_eq!(h.packet.d, Some([id(today), 26]));
+        assert_eq!(h.tokens.devices.len(), 2);
+        assert_eq!(
+            harness::effective(h, &state.harness_devices).packet.d,
+            h.packet.d
+        );
+        // The final total is not captured as this Mac's observation.
+        let mut c = cloud::Catalog::default();
+        c.capture(&state, a.clone());
+        assert!(
+            c.snapshots
+                .iter()
+                .all(|s| s.usages.iter().all(|u| u.packet.p != harness::PROVIDER))
+        );
     }
     #[test]
     fn two_macs_converge_for_all_periods_without_counting_codex_twice() {

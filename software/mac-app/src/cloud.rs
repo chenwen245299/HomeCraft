@@ -386,6 +386,41 @@ impl Snapshot {
 #[serde(deny_unknown_fields)]
 pub struct Catalog {
     pub snapshots: Vec<Snapshot>,
+    /// Shared files already merged into these snapshots, by path, with the identity and
+    /// change times they had when read. Merging is idempotent, so an unchanged file is not
+    /// read again; tens of megabytes of call records were re-parsed every 30 seconds.
+    /// In memory only: a catalog loaded from the local cache reads every file once.
+    #[serde(skip)]
+    imported: BTreeMap<PathBuf, (Stamp, i64)>,
+    /// This Mac's day files as this App last wrote them: content digest and the file's stamp
+    /// afterwards. The same content over an untouched file is not coordinated and written
+    /// again (up to two files per day for 90 days, every pass).
+    #[serde(skip)]
+    published: BTreeMap<PathBuf, ([u8; 32], Stamp)>,
+    /// The Harness observation behind the last published Harness files, with their stamps.
+    #[serde(skip)]
+    harness_published: Option<(HarnessKey, Vec<(PathBuf, Stamp)>)>,
+    /// Every Mac's own DeepSeek Harness counts (harness::meter), by origin id. A few
+    /// kilobytes per Mac, read again from iCloud after a restart.
+    #[serde(skip)]
+    pub meters: BTreeMap<String, crate::harness::meter::Source>,
+}
+/// A Harness snapshot without its call records, plus those records.
+type HarnessKey = (Vec<u8>, Vec<crate::harness::Ledger>);
+pub(crate) type Stamp = [i64; 6];
+/// Device, inode, size, and nanosecond modification and change times. iCloud replaces a
+/// changed document; the change time also catches a rewrite keeping size and mtime.
+pub(crate) fn stamp(path: &Path) -> Option<Stamp> {
+    use std::os::unix::fs::MetadataExt;
+    let m = fs::symlink_metadata(path).ok().filter(|m| m.is_file())?;
+    Some([
+        m.dev() as i64,
+        m.ino() as i64,
+        m.size() as i64,
+        m.mtime(),
+        m.mtime_nsec(),
+        m.ctime().saturating_mul(1_000_000_000) + m.ctime_nsec(),
+    ])
 }
 impl Catalog {
     fn merge(&mut self, snapshot: Snapshot) {
@@ -422,7 +457,7 @@ impl Catalog {
             return;
         }
         let day = day_id((chrono::Utc::now() + chrono::Duration::hours(8)).date_naive());
-        let usages = state
+        let mut usages: Vec<Summary> = state
             .readings
             .iter()
             .filter(|r| !state.cloud_sources.contains_key(&r.packet.p))
@@ -430,6 +465,18 @@ impl Catalog {
             .filter(|r| timestamp_day(r.packet.t) == Some(day))
             .filter_map(Summary::from_reading)
             .collect();
+        // A Harness observation carries megabytes of call records. A newer read time alone
+        // must not rewrite and re-upload them every refresh, nor make every other Mac read
+        // them again: keep the stored observation until anything but its read time changes,
+        // the day turns, or it is an hour old.
+        usages.retain(|u| {
+            !self
+                .snapshots
+                .iter()
+                .filter(|s| s.origin.id == origin.id && s.day == day)
+                .flat_map(|s| &s.usages)
+                .any(|old| old.key() == u.key() && same_harness_observation(old, u))
+        });
         let primary = state
             .telemetry
             .as_ref()
@@ -707,6 +754,24 @@ fn timestamp_day(t: i64) -> Option<i64> {
     chrono::DateTime::from_timestamp(t, 0)
         .map(|d| day_id((d + chrono::Duration::hours(8)).date_naive()))
 }
+/// How long an unchanged Harness observation keeps its stored read time. Only the shown
+/// sync time depends on it; totals come from the call records alone.
+const HARNESS_REFRESH: i64 = 3600;
+/// Whether `new` repeats the stored Harness observation `old` except for a recent read time.
+/// Merging it would only advance that time (the merged packet is rebuilt from these fields).
+fn same_harness_observation(old: &Summary, new: &Summary) -> bool {
+    let (a, b) = (&old.packet, &new.packet);
+    a.p == crate::harness::PROVIDER
+        && b.p == a.p
+        && new.harness_ledger.is_some()
+        && old.harness_ledger == new.harness_ledger
+        && (a.s, &a.o, a.d, a.wt, a.mt, a.u) == (b.s, &b.o, b.d, b.wt, b.mt, b.u)
+        && (old.lifetime, old.peak_daily, old.context, &old.account)
+            == (new.lifetime, new.peak_daily, new.context, &new.account)
+        && old.breakdown.is_none()
+        && new.breakdown.is_none()
+        && (0..HARNESS_REFRESH).contains(&(b.t - a.t))
+}
 pub fn codex_total(state: &State, day: i64) -> Option<u64> {
     codex_period_total(state, day, 0)
 }
@@ -823,6 +888,35 @@ pub(crate) fn atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let _ = fs::remove_file(temp);
     }
     result
+}
+/// The local cache restores the window quickly after a restart and keeps this Mac's call
+/// records. Writing its tens of megabytes on every 30-second pass, when typically only read
+/// times moved, is deferred: call records or the day changing still save at once.
+#[derive(Clone)]
+struct Saved {
+    at: std::time::Instant,
+    key: (i64, Vec<(i64, String, crate::harness::Ledger)>),
+}
+impl Saved {
+    const INTERVAL: Duration = Duration::from_secs(600);
+    fn key(c: &Catalog) -> (i64, Vec<(i64, String, crate::harness::Ledger)>) {
+        let today = day_id((chrono::Utc::now() + chrono::Duration::hours(8)).date_naive());
+        let ledgers = c
+            .snapshots
+            .iter()
+            .flat_map(|s| {
+                s.usages.iter().filter_map(|u| {
+                    u.harness_ledger
+                        .clone()
+                        .map(|l| (s.day, s.origin.id.clone(), l))
+                })
+            })
+            .collect();
+        (today, ledgers)
+    }
+    fn due(&self, key: &(i64, Vec<(i64, String, crate::harness::Ledger)>)) -> bool {
+        self.at.elapsed() >= Self::INTERVAL || self.key != *key
+    }
 }
 fn load(root: &Path) -> Catalog {
     let current = read_json::<Catalog>(&root.join(".cloud-cache-v5.json"), MAX_HARNESS_CACHE)
@@ -955,26 +1049,48 @@ fn sync_days() -> (i64, i64) {
     (day_id(today - chrono::Duration::days(89)), day_id(today))
 }
 /// Only publish our own partitions. Imported sources can never be echoed as our usage.
+#[cfg(test)]
 fn exchange(folder: &Path, catalog: &mut Catalog, origin: &Origin) -> Result<usize> {
+    exchange_with(folder, catalog, origin, None, false)
+}
+/// `own`: this Mac's plugin counts to share. `metered`: totals already come from those
+/// counts, so the call-record files are neither read nor written any more.
+fn exchange_with(
+    folder: &Path,
+    catalog: &mut Catalog,
+    origin: &Origin,
+    own: Option<&crate::harness::meter::Source>,
+    metered: bool,
+) -> Result<usize> {
     folder_ok(folder)?;
     let (usage, climate) = (
         directory(folder, USAGE_DIR)?,
         directory(folder, CLIMATE_DIR)?,
     );
     let mut invalid = 0;
+    // Rebuilt by this pass: only files still present keep an entry.
+    let previous = std::mem::take(&mut catalog.imported);
     for dir in LEGACY_DIRS
         .iter()
         .filter_map(|name| legacy_directory(folder, name))
         .chain([usage.clone(), climate.clone()])
     {
-        invalid += import(&dir, catalog)?;
+        invalid += import(&dir, catalog, &previous)?;
     }
-    let harness_dir = if usage.join("Harness").exists()
+    // Created only by a Mac that has plugin counts to share.
+    match legacy_directory(&usage, crate::harness::meter::SHARED_DIR) {
+        Some(dir) => invalid += import_meters(&dir, catalog, &previous)?,
+        None => catalog.meters.clear(),
+    }
+    let harness_dir = if metered {
+        None
+    } else if usage.join("Harness").exists()
         || usage.join("Harness-v3").exists()
         || usage.join("Harness-v2").exists()
         || catalog.snapshots.iter().any(|s| {
             s.origin.id == origin.id && s.usages.iter().any(|u| u.harness_ledger.is_some())
-        }) {
+        })
+    {
         Some(directory(&usage, "Harness")?)
     } else {
         None
@@ -989,19 +1105,23 @@ fn exchange(folder: &Path, catalog: &mut Catalog, origin: &Origin) -> Result<usi
         .transpose()?;
     let mut upgraded = std::collections::BTreeSet::new();
     if let Some(dir) = &harness_v3 {
-        let (bad, sources) = import_harness(dir, catalog, 6, &upgraded)?;
+        let (bad, sources) = import_harness(dir, catalog, 6, &upgraded, &previous)?;
         invalid += bad;
         upgraded.extend(sources);
     }
     if let Some(dir) = &harness_v2 {
-        let (bad, sources) = import_harness(dir, catalog, 5, &upgraded)?;
+        let (bad, sources) = import_harness(dir, catalog, 5, &upgraded, &previous)?;
         invalid += bad;
         upgraded.extend(sources);
     }
     if let Some(dir) = &harness_dir {
-        invalid += import_harness(dir, catalog, 4, &upgraded)?.0;
+        invalid += import_harness(dir, catalog, 4, &upgraded, &previous)?.0;
     }
     let (earliest, latest) = sync_days();
+    let previous = std::mem::take(&mut catalog.published);
+    let mut written = BTreeMap::new();
+    let mut publish =
+        |path: &Path, snapshot: &Snapshot| publish_once(&previous, &mut written, path, snapshot);
     for snapshot in catalog
         .snapshots
         .iter()
@@ -1047,6 +1167,18 @@ fn exchange(folder: &Path, catalog: &mut Catalog, origin: &Origin) -> Result<usi
             )?;
         }
     }
+    // This Mac's plugin counts: one small file, written when they or the day change.
+    if let Some(own) = own.filter(|o| !o.devices.is_empty()) {
+        let dir = directory(&usage, crate::harness::meter::SHARED_DIR)?;
+        publish_once(
+            &previous,
+            &mut written,
+            &dir.join(format!("{}.json", origin.id)),
+            own,
+        )?;
+    }
+    catalog.published = written;
+    let previous = catalog.harness_published.take();
     if let Some(harness_dir) = harness_dir
         && let Some(snapshot) = catalog.snapshots.iter().find(|s| {
             s.origin.id == origin.id && s.usages.iter().any(|u| u.harness_ledger.is_some())
@@ -1057,40 +1189,56 @@ fn exchange(folder: &Path, catalog: &mut Catalog, origin: &Origin) -> Result<usi
         shared.usages.retain(|u| u.harness_ledger.is_some());
         shared.environment = None;
         shared.displays.clear();
-        publish_limit(
-            &harness_v3
-                .as_ref()
-                .unwrap()
-                .join(format!("{}.json", origin.id)),
-            &shared,
-            MAX_HARNESS_FILE,
-        )?;
+        let mut light = shared.clone();
+        let ledgers = light
+            .usages
+            .iter_mut()
+            .filter_map(|u| u.harness_ledger.take())
+            .collect();
+        let key: HarnessKey = (serde_json::to_vec(&light)?, ledgers);
+        // Serializing and comparing three copies of the call records costs real time
+        // each pass; skip it while the records and the files written from them stand.
+        if let Some((old, files)) = previous
+            && old == key
+            && files.iter().all(|(p, s)| stamp(p) == Some(*s))
+        {
+            catalog.harness_published = Some((old, files));
+            return Ok(invalid);
+        }
+        let mut files = vec![];
+        let v3 = harness_v3
+            .as_ref()
+            .unwrap()
+            .join(format!("{}.json", origin.id));
+        publish_limit(&v3, &shared, MAX_HARNESS_FILE)?;
+        files.push(v3);
         for u in &mut shared.usages {
             if let Some(l) = &u.harness_ledger {
                 u.harness_ledger = Some(l.legacy()?);
             }
         }
         shared.version = 5;
-        publish_limit(
-            &harness_v2
-                .as_ref()
-                .unwrap()
-                .join(format!("{}.json", origin.id)),
-            &shared,
-            MAX_HARNESS_FILE,
-        )?;
+        let v2 = harness_v2
+            .as_ref()
+            .unwrap()
+            .join(format!("{}.json", origin.id));
+        publish_limit(&v2, &shared, MAX_HARNESS_FILE)?;
+        files.push(v2);
         if shared.usages.iter().all(|u| {
             u.harness_ledger
                 .as_ref()
                 .is_some_and(|l| l.version == 1 && !l.conflict)
         }) {
             shared.version = 4;
-            publish_limit(
-                &harness_dir.join(format!("{}.json", origin.id)),
-                &shared,
-                MAX_HARNESS_FILE,
-            )?;
+            let v1 = harness_dir.join(format!("{}.json", origin.id));
+            publish_limit(&v1, &shared, MAX_HARNESS_FILE)?;
+            files.push(v1);
         }
+        catalog.harness_published = files
+            .into_iter()
+            .map(|p| stamp(&p).map(|s| (p, s)))
+            .collect::<Option<Vec<_>>>()
+            .map(|files| (key, files));
     }
     Ok(invalid)
 }
@@ -1099,6 +1247,7 @@ fn import_harness(
     catalog: &mut Catalog,
     version: u8,
     skip: &std::collections::BTreeSet<String>,
+    previous: &BTreeMap<PathBuf, (Stamp, i64)>,
 ) -> Result<(usize, std::collections::BTreeSet<String>)> {
     let (earliest, latest) = sync_days();
     let mut paths = fs::read_dir(dir)?
@@ -1136,6 +1285,17 @@ fn import_harness(
             continue;
         }
         budget -= size;
+        let stamp = stamp(&path);
+        if let Some(stamp) = stamp
+            && let Some(&(_, day)) = previous.get(&path).filter(|(s, _)| *s == stamp)
+            && day >= earliest
+            && day <= latest
+        {
+            // Unchanged and already merged as this version's source for `id`.
+            sources.insert(id.to_owned());
+            catalog.imported.insert(path, (stamp, day));
+            continue;
+        }
         let read = epaper_macos::coordinated(&path, false, |p| {
             read_json::<Snapshot>(p, MAX_HARNESS_FILE)
                 .map_err(|_| std::io::Error::other("Harness 同步明细无效"))
@@ -1153,15 +1313,80 @@ fn import_harness(
                     && s.day <= latest =>
             {
                 sources.insert(s.origin.id.clone());
-                catalog.merge(s)
+                let day = s.day;
+                catalog.merge(s);
+                if let Some(stamp) = stamp {
+                    catalog.imported.insert(path, (stamp, day));
+                }
             }
             _ => invalid += 1,
         }
     }
     Ok((invalid, sources))
 }
+/// Every Mac's shared plugin counts (harness::meter); an unchanged file is not read again.
+fn import_meters(
+    dir: &Path,
+    catalog: &mut Catalog,
+    previous: &BTreeMap<PathBuf, (Stamp, i64)>,
+) -> Result<usize> {
+    let mut invalid = 0;
+    let mut seen = BTreeMap::new();
+    let mut paths = fs::read_dir(dir)?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .collect::<Vec<_>>();
+    paths.sort();
+    for path in paths.into_iter().take(32) {
+        let Some(raw) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let name = raw
+            .strip_prefix('.')
+            .and_then(|n| n.strip_suffix(".icloud"))
+            .unwrap_or(raw);
+        let Some(id) = name.strip_suffix(".json").filter(|id| {
+            id.len() == 16
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        }) else {
+            continue;
+        };
+        let id = id.to_owned();
+        let path = path.with_file_name(name);
+        let stamp = stamp(&path);
+        if let Some(stamp) = stamp
+            && previous.get(&path) == Some(&(stamp, 0))
+            && let Some(old) = catalog.meters.get(&id)
+        {
+            seen.insert(id, old.clone());
+            catalog.imported.insert(path, (stamp, 0));
+            continue;
+        }
+        let read = epaper_macos::coordinated(&path, false, |p| {
+            read_json::<crate::harness::meter::Source>(p, MAX_FILE)
+                .map_err(|_| std::io::Error::other("插件计量文件无效"))
+        });
+        match read {
+            Ok(source) if source.valid() && source.origin.id == id => {
+                if let Some(stamp) = stamp {
+                    catalog.imported.insert(path, (stamp, 0));
+                }
+                seen.insert(id, source);
+            }
+            _ => invalid += 1,
+        }
+    }
+    catalog.meters = seen;
+    Ok(invalid)
+}
 /// Reads every day file in one folder (iCloud placeholders download on coordinated read).
-fn import(dir: &Path, catalog: &mut Catalog) -> Result<usize> {
+fn import(
+    dir: &Path,
+    catalog: &mut Catalog,
+    previous: &BTreeMap<PathBuf, (Stamp, i64)>,
+) -> Result<usize> {
     let (earliest, latest) = sync_days();
     let files = fs::read_dir(dir)?
         .filter_map(Result::ok)
@@ -1212,6 +1437,11 @@ fn import(dir: &Path, catalog: &mut Catalog) -> Result<usize> {
             continue;
         }
         budget = budget.saturating_sub(size);
+        let stamp = stamp(&path);
+        if let Some(stamp) = stamp.filter(|s| previous.get(&path) == Some(&(*s, day))) {
+            catalog.imported.insert(path, (stamp, day));
+            continue;
+        }
         let read = epaper_macos::coordinated(&path, false, |p| {
             read_json::<Snapshot>(p, MAX_FILE).map_err(|_| std::io::Error::other("同步文档无效"))
         });
@@ -1222,28 +1452,48 @@ fn import(dir: &Path, catalog: &mut Catalog) -> Result<usize> {
                     && s.version <= 3
                     && s.usages.iter().all(|u| u.harness_ledger.is_none()) =>
             {
-                catalog.merge(s)
+                catalog.merge(s);
+                if let Some(stamp) = stamp {
+                    catalog.imported.insert(path, (stamp, day));
+                }
             }
             _ => invalid += 1,
         }
     }
     Ok(invalid)
 }
-fn publish(path: &Path, snapshot: &Snapshot) -> Result<()> {
-    publish_limit(path, snapshot, MAX_FILE)
-}
 fn publish_limit(path: &Path, snapshot: &Snapshot, limit: u64) -> Result<()> {
+    publish_bytes(path, &serde_json::to_vec(snapshot)?, limit)
+}
+/// `publish`, unless this App last wrote the same content and the file is untouched since.
+fn publish_once(
+    previous: &BTreeMap<PathBuf, ([u8; 32], Stamp)>,
+    written: &mut BTreeMap<PathBuf, ([u8; 32], Stamp)>,
+    path: &Path,
+    snapshot: &impl Serialize,
+) -> Result<()> {
+    use sha2::Digest;
     let bytes = serde_json::to_vec(snapshot)?;
+    let digest: [u8; 32] = sha2::Sha256::digest(&bytes).into();
+    if stamp(path).is_none_or(|s| previous.get(path) != Some(&(digest, s))) {
+        publish_bytes(path, &bytes, MAX_FILE)?;
+    }
+    if let Some(s) = stamp(path) {
+        written.insert(path.to_owned(), (digest, s));
+    }
+    Ok(())
+}
+fn publish_bytes(path: &Path, bytes: &[u8], limit: u64) -> Result<()> {
     ensure!(bytes.len() as u64 <= limit, "同步摘要过大");
     epaper_macos::coordinated(path, true, |p| {
         // Avoid a new upload when nothing changed.
         if fs::symlink_metadata(p)
             .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink() && m.len() <= limit)
-            && fs::read(p).ok().as_deref() == Some(bytes.as_slice())
+            && fs::read(p).ok().as_deref() == Some(bytes)
         {
             return Ok(());
         }
-        atomic(p, &bytes)
+        atomic(p, bytes)
     })?;
     Ok(())
 }
@@ -1310,7 +1560,11 @@ pub fn spawn(root: PathBuf, events: Events) -> tokio::sync::mpsc::UnboundedSende
         let mut timer = tokio::time::interval(Duration::from_secs(30));
         let mut watch = tokio::time::interval(Duration::from_secs(5));
         let mut seen: Option<Vec<(String, u64, u128)>> = None;
-        let mut job: Option<tokio::task::JoinHandle<(Catalog, Result<usize>)>> = None;
+        #[allow(clippy::type_complexity)]
+        let mut job: Option<
+            tokio::task::JoinHandle<(Catalog, Result<usize>, Vec<DeviceUsage>, Option<Saved>)>,
+        > = None;
+        let mut saved: Option<Saved> = None;
         let mut pending = true;
         let mut generation = 0u64;
         let mut job_generation = 0;
@@ -1336,12 +1590,13 @@ pub fn spawn(root: PathBuf, events: Events) -> tokio::sync::mpsc::UnboundedSende
                 }
                 result=async {job.as_mut().unwrap().await},if job.is_some()=> {
                     job=None;
-                    if let Ok((next,result))=result {
+                    if let Ok((next,result,harness,mark))=result {
                         catalog=next;
+                        if mark.is_some() {saved=mark;}
                         if job_generation==generation {
                             events.update(|s| {
                                 s.cloud_data=catalog.clone();
-                                s.harness_devices=crate::harness::merge_devices(&s.harness_devices,&catalog.harness());
+                                s.harness_devices=crate::harness::merge_devices(&s.harness_devices,&harness);
                                 s.cloud.busy=false;
                                 s.cloud.error=result.is_err();
                                 if settings.folder.is_some(){match result {
@@ -1360,31 +1615,48 @@ pub fn spawn(root: PathBuf, events: Events) -> tokio::sync::mpsc::UnboundedSende
                 let Some(state) = state else {
                     continue;
                 };
-                let (root, origin, mut next, folder) = (
+                let (root, origin, mut next, folder, last) = (
                     root.clone(),
                     origin.clone(),
                     catalog.clone(),
                     settings.folder.clone(),
+                    saved.clone(),
                 );
                 events.update(|s| s.cloud.busy = folder.is_some());
                 job = Some(tokio::task::spawn_blocking(move || {
                     next.capture(&state, origin.clone());
+                    let metered = state.harness_switch.active();
+                    // Shared with a fixed time per day: a new day is confirmed once.
+                    let today = (chrono::Utc::now() + chrono::Duration::hours(8)).date_naive();
+                    let own = crate::harness::meter::Source {
+                        version: 1,
+                        origin: origin.clone(),
+                        at: today.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp() - 8 * 3600,
+                        devices: state.harness_meter.clone(),
+                    };
                     let result = folder.as_ref().map_or(Ok(0), |folder| {
                         ensure!(
                             epaper_macos::is_icloud_directory(folder),
                             "iCloud Drive 文件夹暂不可用"
                         );
-                        exchange(folder, &mut next, &origin)
+                        exchange_with(folder, &mut next, &origin, Some(&own), metered)
                     });
-                    let saved = save_cache(&root, &next);
-                    (
-                        next,
-                        if saved {
-                            result
+                    let mut mark = None;
+                    let mut result = result;
+                    let key = Saved::key(&next);
+                    if last.as_ref().is_none_or(|last| last.due(&key)) {
+                        if save_cache(&root, &next) {
+                            mark = Some(Saved {
+                                at: std::time::Instant::now(),
+                                key,
+                            });
                         } else {
-                            Err(anyhow::anyhow!("本机数据未保存"))
-                        },
-                    )
+                            result = Err(anyhow::anyhow!("本机数据未保存"));
+                        }
+                    }
+                    // Resolved here, off the async worker and outside the state lock.
+                    let harness = if metered { vec![] } else { next.harness() };
+                    (next, result, harness, mark)
                 }));
             }
         }
@@ -2326,5 +2598,201 @@ mod tests {
         local_reading.packet.t = usage::now() + 1;
         state.readings.push(local_reading);
         assert!(presentation(state).cloud_sources.is_empty());
+    }
+    #[test]
+    fn an_unchanged_harness_observation_is_not_republished_but_changes_reach_peers() {
+        let temp =
+            std::env::temp_dir().join(format!("homecraft-quiet-{:016x}", rand::random::<u64>()));
+        fs::create_dir(&temp).unwrap();
+        let (a, b) = (origin("1111111111111111"), origin("2222222222222222"));
+        let state = |r: &Reading| State {
+            readings: vec![r.clone()],
+            ..Default::default()
+        };
+        // Two read times of the same day, never in the future beyond the accepted skew.
+        let today = (chrono::Utc::now() + chrono::Duration::hours(8)).date_naive();
+        let midnight = today.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp() - 8 * 3600;
+        let base = (usage::now() - 120).max(midnight + 1);
+        let mut first = crate::harness::test_reading(&a.id, 100);
+        first.packet.t = base;
+        let mut x = Catalog::default();
+        x.capture(&state(&first), a.clone());
+        assert_eq!(exchange(&temp, &mut x, &a).unwrap(), 0);
+        let harness = temp.join(USAGE_DIR);
+        let files = ["Harness-v3", "Harness-v2", "Harness"]
+            .map(|dir| harness.join(dir).join(format!("{}.json", a.id)));
+        let written = files.clone().map(|f| stamp(&f).unwrap());
+        // Re-reading the same records only advances the read time: nothing is rewritten.
+        let mut again = first.clone();
+        again.packet.t = base + 30;
+        x.capture(&state(&again), a.clone());
+        assert_eq!(exchange(&temp, &mut x, &a).unwrap(), 0);
+        assert_eq!(files.clone().map(|f| stamp(&f).unwrap()), written);
+        assert_eq!(x.harness()[0].t, base);
+        // A peer reads the records once, then sees new records as soon as they are published.
+        let mut y = Catalog::default();
+        assert_eq!(exchange(&temp, &mut y, &b).unwrap(), 0);
+        let total = |c: &Catalog| {
+            crate::harness::effective(&usage::empty(4, 0, ""), &c.harness())
+                .packet
+                .d
+                .unwrap()[1]
+        };
+        assert_eq!(total(&y), 100);
+        // A settled retry revision of the same attempt: new records, no conflict.
+        let mut changed = crate::harness::test_reading(&a.id, 250);
+        std::sync::Arc::make_mut(&mut changed.tokens.harness_ledger.as_mut().unwrap().calls)[0]
+            .revision = 2;
+        changed.packet.t = base + 60;
+        x.capture(&state(&changed), a.clone());
+        assert_eq!(exchange(&temp, &mut x, &a).unwrap(), 0);
+        assert_ne!(stamp(&files[0]).unwrap(), written[0]);
+        assert_eq!(x.harness()[0].t, base + 60);
+        assert_eq!(exchange(&temp, &mut y, &b).unwrap(), 0);
+        assert_eq!(total(&y), 250);
+        // A file removed or replaced behind the App's back is written again.
+        fs::remove_file(&files[1]).unwrap();
+        let day = temp
+            .join(USAGE_DIR)
+            .join(format!("{}-{}.json", crate::home::model::day(), b.id));
+        y.merge(snap(
+            &b.id,
+            vec![summary(&b.id, "b@example.test", usage::now(), 7)],
+        ));
+        assert_eq!(exchange(&temp, &mut y, &b).unwrap(), 0);
+        let peer_day = fs::read(&day).unwrap();
+        fs::remove_file(&day).unwrap();
+        assert_eq!(exchange(&temp, &mut x, &a).unwrap(), 0);
+        assert!(files[1].is_file());
+        assert_eq!(exchange(&temp, &mut y, &b).unwrap(), 0);
+        assert_eq!(fs::read(&day).unwrap(), peer_day);
+        // The peer's Codex summary imported once stays merged while its file is unchanged.
+        assert_eq!(exchange(&temp, &mut x, &a).unwrap(), 0);
+        assert_eq!(exchange(&temp, &mut x, &a).unwrap(), 0);
+        assert!(
+            x.snapshots
+                .iter()
+                .any(|s| s.origin.id == b.id && s.usages.iter().any(|u| u.packet.p == 0))
+        );
+        let _ = fs::remove_dir_all(&temp);
+    }
+    #[test]
+    fn only_the_read_time_of_a_recent_harness_observation_is_ignored() {
+        let mut reading = crate::harness::test_reading("1111111111111111", 100);
+        let old = Summary::from_reading(&reading).unwrap();
+        let at = |dt: i64| {
+            let mut s = old.clone();
+            s.packet.t += dt;
+            s
+        };
+        assert!(same_harness_observation(&old, &at(0)));
+        assert!(same_harness_observation(&old, &at(HARNESS_REFRESH - 1)));
+        assert!(!same_harness_observation(&old, &at(HARNESS_REFRESH)));
+        assert!(!same_harness_observation(&old, &at(-1)));
+        let mut lifetime = at(1);
+        lifetime.lifetime = Some(1);
+        assert!(!same_harness_observation(&old, &lifetime));
+        reading = crate::harness::test_reading("1111111111111111", 101);
+        assert!(!same_harness_observation(
+            &old,
+            &Summary::from_reading(&reading).unwrap()
+        ));
+        let codex = summary("1111111111111111", "a@example.test", usage::now(), 10);
+        assert!(!same_harness_observation(&codex, &codex));
+    }
+    #[test]
+    fn plugin_counts_are_shared_once_and_call_records_stop_after_the_switch() {
+        let temp =
+            std::env::temp_dir().join(format!("homecraft-meter-{:016x}", rand::random::<u64>()));
+        fs::create_dir(&temp).unwrap();
+        let (a, b) = (origin("1111111111111111"), origin("2222222222222222"));
+        let today = (chrono::Utc::now() + chrono::Duration::hours(8)).date_naive();
+        let source = |o: &Origin, n: u64| crate::harness::meter::Source {
+            version: 1,
+            origin: o.clone(),
+            at: today.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp() - 8 * 3600,
+            devices: vec![crate::harness::meter::Device {
+                device: format!("{:0>16}", &o.id[..1]),
+                since: usage::now() * 1000 - 86_400_000,
+                days: [(day_id(today), [n, 1, 0, 1])].into_iter().collect(),
+            }],
+        };
+        // A Mac without plugin counts creates nothing.
+        let mut x = Catalog::default();
+        assert_eq!(exchange_with(&temp, &mut x, &a, None, false).unwrap(), 0);
+        let dir = temp.join(USAGE_DIR).join(crate::harness::meter::SHARED_DIR);
+        assert!(!dir.exists());
+        assert_eq!(
+            exchange_with(&temp, &mut x, &a, Some(&source(&a, 10)), false).unwrap(),
+            0
+        );
+        let file = dir.join(format!("{}.json", a.id));
+        let written = stamp(&file).unwrap();
+        // Unchanged counts are not written again; the other Mac reads them once.
+        assert_eq!(
+            exchange_with(&temp, &mut x, &a, Some(&source(&a, 10)), false).unwrap(),
+            0
+        );
+        assert_eq!(stamp(&file).unwrap(), written);
+        let mut y = Catalog::default();
+        assert_eq!(
+            exchange_with(&temp, &mut y, &b, Some(&source(&b, 3)), true).unwrap(),
+            0
+        );
+        assert_eq!(y.meters[&a.id], source(&a, 10));
+        // Its own file is written after this pass read the folder; it shows up next time.
+        assert!(!y.meters.contains_key(&b.id));
+        assert_eq!(
+            exchange_with(&temp, &mut y, &b, Some(&source(&b, 3)), true).unwrap(),
+            0
+        );
+        assert_eq!(y.meters[&b.id], source(&b, 3));
+        // A metered Mac never creates, reads or writes call-record files.
+        assert!(!temp.join(USAGE_DIR).join("Harness-v3").exists());
+        x.merge(snap(
+            &a.id,
+            vec![Summary::from_reading(&crate::harness::test_reading(&a.id, 100)).unwrap()],
+        ));
+        assert_eq!(exchange_with(&temp, &mut x, &a, None, false).unwrap(), 0);
+        let records = temp.join(USAGE_DIR).join("Harness-v3");
+        assert!(records.join(format!("{}.json", a.id)).is_file());
+        let mut z = Catalog::default();
+        assert_eq!(exchange_with(&temp, &mut z, &b, None, true).unwrap(), 0);
+        assert!(z.harness().is_empty());
+        assert_eq!(z.meters.len(), 2);
+        let _ = fs::remove_dir_all(&temp);
+    }
+    #[test]
+    fn the_local_cache_is_saved_for_new_records_a_new_day_or_after_the_interval() {
+        let mut c = Catalog::default();
+        c.merge(snap(
+            "1111111111111111",
+            vec![
+                Summary::from_reading(&crate::harness::test_reading("1111111111111111", 100))
+                    .unwrap(),
+            ],
+        ));
+        let saved = Saved {
+            at: std::time::Instant::now(),
+            key: Saved::key(&c),
+        };
+        assert!(!saved.due(&Saved::key(&c)));
+        let mut more = c.clone();
+        more.merge(snap(
+            "1111111111111111",
+            vec![
+                Summary::from_reading(&crate::harness::test_reading("1111111111111111", 300))
+                    .unwrap(),
+            ],
+        ));
+        assert!(saved.due(&Saved::key(&more)));
+        let mut next_day = Saved::key(&c);
+        next_day.0 += 1;
+        assert!(saved.due(&next_day));
+        let old = Saved {
+            at: std::time::Instant::now() - Saved::INTERVAL,
+            key: Saved::key(&c),
+        };
+        assert!(old.due(&Saved::key(&c)));
     }
 }

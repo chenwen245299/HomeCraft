@@ -144,7 +144,7 @@ async fn run(
                 }
             });
             let connect = async {
-                let adapter = super::adapter().await?;
+                let adapter = super::fleet_adapter().await?;
                 let wanted = Uuid::parse_str(&id)?;
                 let fresh = adapter
                     .retrieve_peripherals(RetrievePeripheralsOptions {
@@ -188,16 +188,18 @@ async fn run(
         }
         if let Some(l) = link.as_mut() {
             // Same view as the window: local readings, gaps filled from other Macs via iCloud.
+            // Read the resolved snapshot; resolving it again here each second kept a core busy.
+            let view = events.resolved();
             let (readings, harness, synced, weather, todos, poem, totals, places) =
                 if let Ok(s) = events.state.lock() {
                     (
-                        crate::hub::readings(&s),
+                        view.readings.clone(),
                         s.harness_devices.clone(),
                         s.last_read,
                         s.weather.clone(),
                         s.todos.clone(),
                         s.poem.clone(),
-                        crate::home::model::totals_wire(&s, crate::home::model::day()),
+                        crate::home::model::totals_wire(&view, crate::home::model::day()),
                         crate::home::model::places_wire(&s, &id),
                     )
                 } else {

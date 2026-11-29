@@ -2,7 +2,24 @@
 
 源码与公开安装包均使用 [chenwen245299/HomeCraft](https://github.com/chenwen245299/HomeCraft)。当前仓库已经公开，默认 `GITHUB_TOKEN` 即可发布到本仓库，无需额外个人令牌。App 匿名读取公开更新文件，不保存 GitHub 登录凭据。
 
-## 当前发布准备：0.3.6 / build 58（2026-11-26）
+## 当前发布准备：0.3.7 / build 60（2026-11-29）
+
+`v0.3.6` 已发布，保留不改。本次 **0.3.7 / build 60** 修复后台耗电并增加 DeepSeek Harness 插件逐次计量（插件改动在用户自己的插件目录，不在本仓库）：后台屏幕会话共用蓝牙适配器，Harness 文件仅在调用明细变化时重写，iCloud 跳过未变化文件，调用明细的校验与合计结果随明细缓存。说明见 [v0.3.7](../release-notes/v0.3.7.md)，验证边界见 [软件待办](../TASKS.md)。本次不改固件。
+
+版本与说明已准备；需要发布时由用户执行下面的命令。推送 `v0.3.7` 会触发 Release 工作流，App 内自动更新随后可让另一台 Mac 升级。
+
+```sh
+python3 software/tools/release.py check
+git add -A
+git commit -m "fix: 修复后台耗电并改用插件逐次计量 Harness 用量"
+git tag -a v0.3.7 --cleanup=verbatim -F software/release-notes/v0.3.7.md
+git push origin main
+git push origin v0.3.7
+```
+
+当前仅准备说明与命令，未执行提交、打标签或推送。
+
+## 0.3.6 / build 58（2026-11-26）
 
 本地已有 `v0.3.4` 标签，保留不改。本次 **0.3.6 / build 58** 修正 Harness 实时同步重写外层时间导致的日期归属，保留原始 usage 时间和跨周期纠正证据，识别保留修改时间的日志替换；包含 0.3.5 的大缓存、按周期统计与背景绘制修复。说明见 [v0.3.6](../release-notes/v0.3.6.md)，本机安装与验证边界见 [软件待办](../TASKS.md)。本次不改固件。
 

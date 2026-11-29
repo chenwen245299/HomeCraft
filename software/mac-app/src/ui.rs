@@ -106,6 +106,7 @@ impl App {
             let events = Events {
                 state: state.clone(),
                 view_changed: view.notifier(),
+                view: view.published(),
             };
             let dir = root.clone();
             std::thread::spawn(move || {
