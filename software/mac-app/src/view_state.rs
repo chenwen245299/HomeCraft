@@ -30,7 +30,7 @@ impl Cache {
         std::thread::spawn(move || {
             let mut day = crate::home::model::day();
             loop {
-                match changes.recv_timeout(Duration::from_secs(1)) {
+                match changes.recv_timeout(until_next_day(chrono::Utc::now().timestamp())) {
                     Ok(()) => {}
                     Err(mpsc::RecvTimeoutError::Timeout) => {
                         let current = crate::home::model::day();
@@ -77,6 +77,13 @@ impl Cache {
     }
 }
 
+/// Without a backend event the view only changes when the UTC+8 day turns over. Wake just
+/// after that (it asked every second), at most every five minutes in case the clock moved.
+fn until_next_day(now: i64) -> Duration {
+    let left = 86_400 - (now + 8 * 3600).rem_euclid(86_400);
+    Duration::from_secs((left as u64 + 1).min(300))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -92,6 +99,14 @@ mod tests {
             assert!(Instant::now() < deadline, "snapshot did not update");
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+    #[test]
+    fn the_idle_view_wakes_once_after_the_utc8_midnight() {
+        // 2025-12-10 23:59:00 UTC+8.
+        let before = 1_765_382_340;
+        assert_eq!(until_next_day(before), Duration::from_secs(61));
+        assert_eq!(until_next_day(before + 59), Duration::from_secs(2));
+        assert_eq!(until_next_day(before + 60), Duration::from_secs(300));
     }
     #[test]
     fn snapshots_reuse_resolved_values_without_waiting_for_the_backend_lock() {

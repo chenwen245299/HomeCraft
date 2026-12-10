@@ -108,10 +108,12 @@ pub fn spawn(
             .unwrap_or_default()
             .poem;
             let current = pick(crate::usage::now(), &settings).cloned();
-            events.update(|s| {
-                if s.poem != current {
+            events.update_if(|s| {
+                let changed = s.poem != current;
+                if changed {
                     s.poem = current;
                 }
+                changed
             });
             tokio::time::sleep(std::time::Duration::from_secs(20)).await;
         }

@@ -936,10 +936,11 @@ impl Home {
         let rect = ui.max_rect();
         let side = Rect::from_min_size(rect.min, egui::vec2(theme::SIDEBAR, rect.height()));
         let main_full = Rect::from_min_max(egui::pos2(side.right(), rect.top()), rect.max);
-        let feedback_visible = state
+        let feedback_left = state
             .feedback
             .as_ref()
-            .is_some_and(|f| f.visible(usage::now()));
+            .map_or(0, |f| f.remaining(usage::now()));
+        let feedback_visible = feedback_left > 0;
         let main = if feedback_visible && self.sheet == Sheet::None {
             Rect::from_min_max(main_full.min, main_full.max - egui::vec2(0., 44.))
         } else {
@@ -989,8 +990,9 @@ impl Home {
         }
         self.sync_connection_form(&mut intents);
         if feedback_visible {
+            // One frame when the row expires; a busy row's spinner animates by itself.
             ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(250));
+                .request_repaint_after(std::time::Duration::from_secs(feedback_left as u64));
         }
         intents
     }
@@ -1028,7 +1030,7 @@ impl Home {
                 ui.spacing_mut().interact_size.y = 22.;
                 ui.horizontal(|ui| {
                     if f.busy {
-                        ui.add(egui::Spinner::new().size(14.));
+                        theme::spinner(ui, 14.);
                     } else {
                         ui.label(
                             RichText::new(if f.error { "!" } else { "✓" }).color(if f.error {
@@ -1132,8 +1134,7 @@ impl Home {
                     );
                 }
                 if r.packet.p == 0 && state.refreshing_codex {
-                    ui.add(egui::Spinner::new().size(15.))
-                        .on_hover_text("正在读取 Codex…");
+                    theme::spinner(ui, 15.).on_hover_text("正在读取 Codex…");
                 } else if r.packet.p == 0 && r.packet.s == 0 {
                     ui.label(RichText::new("尚未读取").color(t.sheet_muted));
                 } else if r.packet.s == 0 {
@@ -1458,7 +1459,7 @@ impl Home {
         let color = if sheet { t.sheet_muted } else { t.secondary };
         ui.horizontal_wrapped(|ui| {
             if state.refreshing_usage {
-                ui.spinner();
+                theme::spinner(ui, ui.style().spacing.interact_size.y);
                 ui.label(RichText::new("正在刷新…").size(12.).color(color));
             } else {
                 let label = if state.refresh.enabled {

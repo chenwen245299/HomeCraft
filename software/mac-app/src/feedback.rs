@@ -17,7 +17,11 @@ impl Feedback {
         }
     }
     pub fn visible(&self, now: i64) -> bool {
-        now.saturating_sub(self.at) < if self.busy { 180 } else { 12 }
+        self.remaining(now) > 0
+    }
+    /// Seconds until the row disappears; the window needs a new frame only then.
+    pub fn remaining(&self, now: i64) -> i64 {
+        (if self.busy { 180 } else { 12 }) - now.saturating_sub(self.at)
     }
     pub fn summary(&self) -> String {
         if self.error && self.message.starts_with("认证未完成") {

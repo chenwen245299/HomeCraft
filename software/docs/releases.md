@@ -2,11 +2,28 @@
 
 源码与公开安装包均使用 [chenwen245299/HomeCraft](https://github.com/chenwen245299/HomeCraft)。当前仓库已经公开，默认 `GITHUB_TOKEN` 即可发布到本仓库，无需额外个人令牌。App 匿名读取公开更新文件，不保存 GitHub 登录凭据。
 
-## 当前发布准备：0.3.7 / build 60（2026-11-29）
+## 当前发布准备：0.3.8 / build 63（2026-12-10）
+
+`v0.3.7` 已发布（标签指向 95651df），保留不改。本次 **0.3.8 / build 63** 降低 Mac App 空闲耗电与写盘：窗口隐藏时不再每秒唤醒，登录项检查移出主线程，iCloud 日文件和 16 MB 本地缓存不再因读取时间、Codex 未开始窗口或温湿度读数而频繁重写，大缓存的重复解析改为按文件签名缓存；并修复 Codex 账号读取失败被误报为切换。说明见 [v0.3.8](../release-notes/v0.3.8.md)，验证边界见 [软件待办](../TASKS.md)。源码同时包含 E1002 0.3.3 与 3.7 寸 0.2.43 固件改动，Release 工作流不编译或烧录固件。
+
+版本与说明已准备；需要发布时由用户执行下面的命令。推送 `v0.3.8` 会触发 Release 工作流，已安装的 App 随后可通过 App 内更新升级。
+
+```sh
+python3 software/tools/release.py check
+git add -A
+git commit -m "fix: 降低 Mac App 空闲耗电与写盘，屏幕固件启用省电并修正逻辑"
+git tag -a v0.3.8 --cleanup=verbatim -F software/release-notes/v0.3.8.md
+git push origin main
+git push origin v0.3.8
+```
+
+当前仅准备说明与命令，未执行提交、打标签或推送。
+
+## 0.3.7 / build 60（2026-11-29，已发布）
 
 `v0.3.6` 已发布，保留不改。本次 **0.3.7 / build 60** 修复后台耗电并增加 DeepSeek Harness 插件逐次计量（插件改动在用户自己的插件目录，不在本仓库）：后台屏幕会话共用蓝牙适配器，Harness 文件仅在调用明细变化时重写，iCloud 跳过未变化文件，调用明细的校验与合计结果随明细缓存。说明见 [v0.3.7](../release-notes/v0.3.7.md)，验证边界见 [软件待办](../TASKS.md)。本次不改固件。
 
-版本与说明已准备；需要发布时由用户执行下面的命令。推送 `v0.3.7` 会触发 Release 工作流，App 内自动更新随后可让另一台 Mac 升级。
+推送 `v0.3.7` 会触发 Release 工作流，App 内自动更新随后可让另一台 Mac 升级。
 
 ```sh
 python3 software/tools/release.py check

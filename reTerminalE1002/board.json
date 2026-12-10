@@ -41,10 +41,10 @@
     "definition": "../software/protocol/device-v1.json",
     "generated_header": "main/homecraft_wire.h",
     "transport": "BLE Protocomm Security2/patch1",
-    "status": "0.3.0 flashed to app0 only; paired with HomeCraft 0.3.0; full refresh only; totals:1 and SY6974B charge status (read only); places:1 and horizontal weather/places strip in 19b90846; two-display check pending"
+    "status": "0.3.2 app0-only deployed 2026-12-09; authenticated original binding and real HomeCraft sync; display_snapshots:1, fixed cards/error placeholders, 2000ms data advertising, guarded idle recovery; full refresh only; visual confirmation pending"
   },
-  "phase": "HomeCraft color usage firmware 0.3.0 running on device (app0); factory backup saved; on-device validation in progress",
-  "flashed": "app0 only (2026-10-26), see artifacts/firmware-0.3.0-build.json",
+  "phase": "HomeCraft color usage firmware 0.3.2 running on device (app0); factory backup and NVS preserved; see docs/CHECKPOINT.md",
+  "flashed": "app0 only (2026-12-09), see artifacts/fixes-032-deployment.json",
   "observed_hardware": {
     "date": "2026-10-26",
     "usb_vid_pid": "1a86:7523",

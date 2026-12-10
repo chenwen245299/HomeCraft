@@ -619,6 +619,22 @@ impl Updater {
         }
         Ok(())
     }
+    /// How long until `tick` starts the next automatic check, if one is planned. The hidden
+    /// window sleeps until then instead of waking every second to ask.
+    pub fn next_check(&self) -> Option<Duration> {
+        if !self.enabled
+            || !self.settings.auto_check
+            || self.status.busy()
+            || matches!(self.status, Status::Available(_) | Status::Ready(_))
+        {
+            return None;
+        }
+        let start = Duration::from_secs(3).saturating_sub(self.started.elapsed());
+        let interval = self.last_check.map_or(Duration::ZERO, |at| {
+            Duration::from_secs(6 * 3600).saturating_sub(at.elapsed())
+        });
+        Some(start.max(interval) + Duration::from_millis(50))
+    }
     pub fn tick(&mut self) {
         let events: Vec<_> = self
             .job
@@ -840,6 +856,32 @@ mod tests {
         u.started = Instant::now() - Duration::from_secs(10);
         u.tick();
         assert!(u.job.is_none());
+    }
+    #[test]
+    fn the_hidden_window_sleeps_until_the_next_automatic_check() {
+        let mut u = Updater::new(Settings::default(), true, Arc::new(|| {}));
+        assert!(u.next_check().unwrap() <= Duration::from_secs(4));
+        u.last_check = Some(Instant::now());
+        let wait = u.next_check().unwrap();
+        assert!(
+            wait > Duration::from_secs(6 * 3600 - 5) && wait <= Duration::from_secs(6 * 3600 + 1)
+        );
+        u.status = Status::Checking;
+        assert!(u.next_check().is_none());
+        let off = Updater::new(
+            Settings {
+                auto_check: false,
+                auto_download: true,
+            },
+            true,
+            Arc::new(|| {}),
+        );
+        assert!(off.next_check().is_none());
+        assert!(
+            Updater::new(Settings::default(), false, Arc::new(|| {}))
+                .next_check()
+                .is_none()
+        );
     }
     #[test]
     fn cancelling_a_download_does_not_contact_the_server() {

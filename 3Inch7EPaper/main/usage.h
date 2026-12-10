@@ -1,7 +1,6 @@
 #pragma once
 #include "protocol.h"
 
-enum { PROVIDER_ACCOUNT_COUNT = 3 };
 typedef enum { PROVIDER_CODEX, PROVIDER_CLAUDE, PROVIDER_DEEPSEEK, PROVIDER_ARGUS,
                PROVIDER_EXTRA1, PROVIDER_EXTRA2, PROVIDER_EXTRA3, PROVIDER_EXTRA4, PROVIDER_COUNT } provider_id_t;
 typedef enum {
@@ -44,7 +43,6 @@ bool usage_totals_decode(const char *json, usage_totals_t *out);
 void usage_summary_totals(const usage_totals_t *hub, int day, int64_t out[3]);
 
 void usage_record_init(usage_record_t *record);
-bool usage_decode(provider_id_t provider, const char *json, int64_t now, usage_record_t *out);
 const char *usage_provider_name(provider_id_t provider);
 const char *usage_record_name(provider_id_t provider, const usage_record_t *record);
 // Fixed display slots: Codex, Argus, DeepSeek Harness. Data/status never changes the layout.

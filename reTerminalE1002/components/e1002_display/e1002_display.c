@@ -12,7 +12,8 @@
 #include <string.h>
 static spi_device_handle_t spi;
 static bool initialized,powered;
-static void delay_ms(unsigned ms){vTaskDelay(pdMS_TO_TICKS(ms?ms:1));}
+// At least `ms`: with a 10 ms tick, pdMS_TO_TICKS rounds 5 ms to none and 10 ms to anything up to 10.
+static void delay_ms(unsigned ms){vTaskDelay(pdMS_TO_TICKS(ms)+1);}
 static esp_err_t bytes(const void *data,size_t size,bool dc){
  gpio_set_level(E1002_EPD_DC,dc);
  spi_transaction_t t={.length=size*8,.tx_buffer=data};
@@ -37,6 +38,10 @@ static esp_err_t power_on(void){if(!powered){CHECK(cmd(0x04));CHECK(wait_busy())
 esp_err_t e1002_display_init(void){
  gpio_config_t out={.pin_bit_mask=(1ULL<<E1002_EPD_DC)|(1ULL<<E1002_EPD_RESET)|(1ULL<<E1002_SD_CS),.mode=GPIO_MODE_OUTPUT};
  CHECK(gpio_config(&out));gpio_set_level(E1002_SD_CS,1);
+ // Light sleep floats unlisted pins (IDF's GPIO reset workaround): the controller keeps its reset,
+ // command line and chip selects driven between refreshes.
+ static const int held[]={E1002_EPD_DC,E1002_EPD_RESET,E1002_EPD_CS,E1002_SD_CS};
+ for(unsigned i=0;i<sizeof(held)/sizeof(held[0]);++i)CHECK(gpio_sleep_sel_dis(held[i]));
  gpio_config_t in={.pin_bit_mask=1ULL<<E1002_EPD_BUSY,.mode=GPIO_MODE_INPUT};CHECK(gpio_config(&in));
  spi_bus_config_t bus={.mosi_io_num=E1002_EPD_MOSI,.miso_io_num=E1002_EPD_MISO,.sclk_io_num=E1002_EPD_SCK,.quadwp_io_num=-1,.quadhd_io_num=-1,.max_transfer_sz=4096};
  CHECK(spi_bus_initialize(SPI2_HOST,&bus,SPI_DMA_CH_AUTO));
@@ -53,8 +58,7 @@ static esp_err_t controller_init(void){
  for(unsigned i=0;i<sizeof(settings)/sizeof(settings[0]);++i)CHECK(reg(settings[i].c,settings[i].b,settings[i].n));
  powered=false;CHECK(power_on());initialized=true;return ESP_OK;
 }
-esp_err_t e1002_display_present(const uint8_t *frame,const e1002_rect_t *region,uint32_t *elapsed_ms){
- if(!spi||!frame)return ESP_ERR_INVALID_STATE;
+static esp_err_t present(const uint8_t *frame,const e1002_rect_t *region,uint32_t *elapsed_ms){
  e1002_rect_t r=region?*region:(e1002_rect_t){0,0,800,480};
  // Partial windows must sit on 8-pixel columns, as in the vendor driver's writeImage path.
  if(r.x<0||r.y<0||r.w<=0||r.h<=0||r.x+r.w>800||r.y+r.h>480||(r.x&7)||(r.w&7))return ESP_ERR_INVALID_ARG;
@@ -69,4 +73,12 @@ esp_err_t e1002_display_present(const uint8_t *frame,const e1002_rect_t *region,
  CHECK(reg(0x02,&zero,1));CHECK(wait_busy());powered=false;
  if(elapsed_ms)*elapsed_ms=(esp_timer_get_time()-start)/1000;
  return ESP_OK;
+}
+esp_err_t e1002_display_present(const uint8_t *frame,const e1002_rect_t *region,uint32_t *elapsed_ms){
+ if(!spi||!frame)return ESP_ERR_INVALID_STATE;
+ esp_err_t e=present(frame,region,elapsed_ms);
+ // A failed update must not leave the panel's charge pump on until the next success: switch it off
+ // (best effort; BUSY may be stuck) and reset the controller before the next attempt.
+ if(e!=ESP_OK&&e!=ESP_ERR_INVALID_ARG&&(initialized||powered)){uint8_t zero=0;(void)reg(0x02,&zero,1);powered=false;initialized=false;}
+ return e;
 }

@@ -231,121 +231,12 @@ void usage_summary_totals(const usage_totals_t *hub,int day,int64_t out[3])
             ? hub->tokens[i] : -1;
 }
 
-static bool money(const cJSON *item, double *out)
-{
-    if (number(item, out)) return fabs(*out) < 1e12;
-    if (!cJSON_IsString(item) || !item->valuestring[0]) return false;
-    char *end;
-    errno = 0;
-    double value = strtod(item->valuestring, &end);
-    if (*end || errno || !isfinite(value) || fabs(value) >= 1e12) return false;
-    *out = value;
-    return true;
-}
-
-static int remaining(const cJSON *item)
-{
-    double used;
-    if (!number(item, &used)) return -1;
-    return (int)lround(fmax(0, fmin(100, 100 - used)) * 10);
-}
-
-static int64_t epoch(const cJSON *item)
-{
-    double value;
-    if (number(item, &value)) return value >= 1577836800 && value <= 4102444800 ? (int64_t)value : 0;
-    if (!cJSON_IsString(item)) return 0;
-    int year, month, day, hour, minute, second, used = 0;
-    if (sscanf(item->valuestring, "%d-%d-%dT%d:%d:%d%n", &year, &month, &day, &hour, &minute, &second, &used) != 6 ||
-        year < 2020 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31 ||
-        hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59) return 0;
-    const char *tail = item->valuestring + used;
-    if (*tail == '.') { ++tail; while (*tail >= '0' && *tail <= '9') ++tail; }
-    int offset = 0;
-    if ((*tail == 'Z' || *tail == 'z') && tail[1] == 0) { }
-    else if (*tail == '+' || *tail == '-') {
-        int oh, om, n = 0;
-        if (sscanf(tail + 1, "%2d:%2d%n", &oh, &om, &n) != 2 || tail[1+n] || oh > 23 || om > 59) return 0;
-        offset = (oh * 60 + om) * 60 * (*tail == '+' ? 1 : -1);
-    } else return 0;
-    // Civil date -> UTC epoch without changing the process timezone.
-    year -= month <= 2;
-    int era = year / 400, yoe = year - era * 400;
-    int doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1;
-    int64_t days = (int64_t)era * 146097 + yoe * 365 + yoe/4 - yoe/100 + doy - 719468;
-    return days * 86400 + hour * 3600 + minute * 60 + second - offset;
-}
-
 void usage_record_init(usage_record_t *r)
 {
     memset(r, 0, sizeof(*r));
     for (unsigned i = 0; i < 3; ++i) r->windows[i].remaining_tenths = -1;
     r->daily_tokens = r->latest_daily_tokens = r->weekly_tokens = r->monthly_tokens = -1;
     r->yesterday_tokens=-1;r->yesterday_week_used_tenths=-1;
-}
-
-bool usage_decode(provider_id_t provider, const char *json, int64_t now, usage_record_t *out)
-{
-    if (!json || strlen(json) > 32768 || now < 1577836800) return false;
-    const char *end;
-    cJSON *root = cJSON_ParseWithOpts(json, &end, true);
-    if (!cJSON_IsObject(root)) { cJSON_Delete(root); return false; }
-    usage_record_t r;
-    usage_record_init(&r);
-    bool valid = false;
-    if (provider == PROVIDER_CODEX) {
-        const cJSON *limits = field(root, "rate_limit");
-        if (cJSON_IsObject(limits)) {
-            valid = true;
-            const char *keys[] = {"primary_window", "secondary_window"};
-            for (unsigned i = 0; i < 2; ++i) {
-                const cJSON *w = field(limits, keys[i]);
-                if (!cJSON_IsObject(w)) continue;
-                double seconds;
-                int mins = number(field(w, "limit_window_seconds"), &seconds) && seconds > 0 && seconds <= 31536000 ? (int)(seconds / 60) : 0;
-                unsigned slot = mins >= 27*1440 && mins <= 32*1440 ? 2 : (mins >= 5*1440 && mins <= 8*1440 ? 1 : 0);
-                r.windows[slot] = (quota_window_t){remaining(field(w, "used_percent")), mins, epoch(field(w, "reset_at"))};
-            }
-        }
-    } else if (provider == PROVIDER_CLAUDE) {
-        const char *keys[] = {"five_hour", "seven_day", "monthly"};
-        const int minutes[] = {300, 10080, 43200};
-        for (unsigned i = 0; i < 3; ++i) {
-            const cJSON *w = field(root, keys[i]);
-            if (w) valid = true; // Explicit null windows remain unknown.
-            if (!cJSON_IsObject(w)) continue;
-            r.windows[i] = (quota_window_t){remaining(field(w, "utilization")), minutes[i], epoch(field(w, "resets_at"))};
-        }
-        const cJSON *extra = field(root, "extra_usage");
-        double spent, limit;
-        if (cJSON_IsTrue(field(extra, "is_enabled")) && money(field(extra, "used_credits"), &spent) && money(field(extra, "monthly_limit"), &limit) && spent >= 0 && limit >= 0) {
-            r.monthly_spend_available = true;
-            r.monthly_used = spent / 100; r.monthly_limit = limit / 100;
-            strcpy(r.currency, "USD");
-            // Extra-usage budget is money, never the subscription's monthly quota.
-        }
-    } else if (provider == PROVIDER_DEEPSEEK) {
-        const cJSON *balances = field(root, "balance_infos");
-        if (cJSON_IsArray(balances)) {
-            const cJSON *row;
-            cJSON_ArrayForEach(row, balances) {
-                const cJSON *currency = field(row, "currency");
-                double value;
-                if (!cJSON_IsString(currency) ||
-                    (strcmp(currency->valuestring, "CNY") && strcmp(currency->valuestring, "USD")) ||
-                    !money(field(row, "total_balance"), &value)) continue;
-                r.balance_available = true; r.balance = value;
-                snprintf(r.currency, sizeof(r.currency), "%s", currency->valuestring);
-                valid = true;
-                if (!strcmp(r.currency, "CNY")) break;
-            }
-        }
-    }
-    cJSON_Delete(root);
-    if (!valid) return false;
-    r.fetched_at = now; r.configured = true; r.has_data = true; r.status = USAGE_OK;
-    *out = r;
-    return true;
 }
 
 const char *usage_provider_name(provider_id_t p)

@@ -58,6 +58,18 @@ gesture_t power_button_update(power_button_t *p, bool raw_down, uint64_t now)
     return gesture;
 }
 
+unsigned power_button_replay(power_button_t *p, bool was_down, uint64_t last, uint64_t now, gesture_t out[3])
+{
+    unsigned n = 0;
+    if (now < 60 || last > now - 60) return 0;
+    const struct { bool down; uint64_t at; } steps[] = {{!was_down, now - 50}, {!was_down, now - 25}, {was_down, now - 20}};
+    for (unsigned i = 0; i < 3; ++i) {
+        gesture_t g = power_button_update(p, steps[i].down, steps[i].at);
+        if (g != GESTURE_NONE) out[n++] = g;
+    }
+    return n;
+}
+
 bool orientation_update(orientation_filter_t *f, float x, float y, float z, uint64_t now)
 {
     if (!isfinite(x) || !isfinite(y) || !isfinite(z)) return false;

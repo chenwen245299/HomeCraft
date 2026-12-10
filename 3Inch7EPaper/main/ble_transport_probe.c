@@ -20,3 +20,22 @@ void ble_transport_probe(ble_transport_probe_t *out)
     ble_hs_lock();ble_gap_conn_foreach_handle(count_connection,&out->connections);ble_hs_unlock();
     out->advertising=ble_gap_adv_active();
 }
+// The GAP calls below take the host lock themselves: never call them with it held.
+int ble_transport_request_data_params(uint16_t handle)
+{
+    if(!ble_hs_synced())return BLE_HS_ENOTSYNCED;
+    const struct ble_gap_upd_params params={.itvl_min=BLE_DATA_ITVL_MIN,.itvl_max=BLE_DATA_ITVL_MAX,
+     .latency=BLE_DATA_LATENCY,.supervision_timeout=BLE_DATA_TIMEOUT};
+    return ble_gap_update_params(handle,&params);
+}
+bool ble_transport_params(uint16_t handle,uint16_t out[3])
+{
+    struct ble_gap_conn_desc desc;
+    if(!ble_hs_synced()||ble_gap_conn_find(handle,&desc))return false;
+    out[0]=desc.conn_itvl;out[1]=desc.conn_latency;out[2]=desc.supervision_timeout;return true;
+}
+int ble_transport_terminate(uint16_t handle)
+{
+    if(!ble_hs_synced())return BLE_HS_ENOTSYNCED;
+    return ble_gap_terminate(handle,BLE_ERR_REM_USER_CONN_TERM);
+}

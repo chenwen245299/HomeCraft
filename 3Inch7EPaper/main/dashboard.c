@@ -601,7 +601,7 @@ static void network_page(canvas_t *c, const dashboard_state_t *s)
                                "试连失败，旧网络保留；可在应用重试", "保存失败，请重新配网"};
         canvas_text(c, x, y + 184, phase[n->ble_status < 5 ? n->ble_status : 0], &font12, 1, true);
         canvas_text(c, x, y + 217, "加密传输 · 本次配对码10分钟有效", &font12, 1, true);
-        canvas_text(c, 32, portrait ? 690 : 376, n->connected ? "Wi-Fi 已连接 · 后台继续查询" : "等待配置 Wi-Fi · 校时将在联网后开始", &font12, 1, true);
+        canvas_text(c, 32, portrait ? 690 : 376, n->connected ? "Wi-Fi 已连接并保存" : "等待配置 Wi-Fi · 校时将在联网后开始", &font12, 1, true);
     } else if (n->setup_active) {
         canvas_text(c, 32, 105, "1 连接设备热点", &font16, 1, true);
         canvas_text(c, 32, 140, n->ap_ssid, &font24, 1, true);
@@ -612,7 +612,7 @@ static void network_page(canvas_t *c, const dashboard_state_t *s)
         canvas_text(c, x, y + 38, "http://192.168.4.1", &font16, 1, true);
         canvas_text(c, x, y + 86, "网页配网码", &font12, 1, true);
         canvas_text(c, x, y + 115, n->setup_code, &font24, 1, true);
-        canvas_text(c, 32, portrait ? 500 : 290, "保存 Wi-Fi 和账户后，设备自动查询", &font12, 1, true);
+        canvas_text(c, 32, portrait ? 500 : 290, "保存 Wi-Fi 后，设备自动连接", &font12, 1, true);
         canvas_text(c, 32, portrait ? 535 : 320, "仅支持2.4 GHz · 配网窗口10分钟", &font12, 1, true);
     } else {
         canvas_text(c, 32, 112, n->connected ? "Wi-Fi 已连接" : "Wi-Fi 未连接", &font24, 1, true);

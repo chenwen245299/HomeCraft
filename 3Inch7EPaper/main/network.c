@@ -5,9 +5,7 @@
 #include "ble_advertising.h"
 #include "energy_policy.h"
 #include "cJSON.h"
-#include "esp_crt_bundle.h"
 #include "esp_event.h"
-#include "esp_http_client.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "esp_mac.h"
@@ -26,6 +24,7 @@
 #include "network_provisioning/manager.h"
 #include "network_provisioning/scheme_ble.h"
 #include "protocomm_security.h"
+#include "protocomm_ble.h"
 #include "esp_srp.h"
 #include "lwip/sockets.h"
 #include <ctype.h>
@@ -37,19 +36,20 @@
 #include <time.h>
 #include <sys/time.h>
 
-#define ACCESS_SIZE 8192
-#define REFRESH_SIZE 2048
-#define RESPONSE_SIZE 32768
-#define CONFIG_VERSION 1
+#define CONFIG_JSON_MAX 1024
+#define CONFIG_VERSION 2
 static const char *TAG = "network";
-typedef struct { char access[ACCESS_SIZE], refresh[REFRESH_SIZE], account[128], client[128]; } provider_auth_t;
 typedef struct {
     uint32_t version;
     char ssid[33], password[65], ap_password[17], setup_code[9];
     unsigned interval_seconds;
-    provider_auth_t auth[2];
-    char deepseek_key[512];
 } device_config_t;
+// Version 1 also held account tokens for on-device usage queries. HomeCraft now reads usage on
+// the Mac only and never copies login tokens to hardware: the shared prefix (Wi-Fi, setup
+// secrets, interval) is carried over once and the old blob, tokens included, is overwritten.
+typedef struct { char access[8192], refresh[2048], account[128], client[128]; } legacy_auth_t;
+typedef struct { device_config_t base; legacy_auth_t auth[2]; char deepseek_key[512]; } legacy_config_v1_t;
+_Static_assert(sizeof(legacy_config_v1_t) == 21636, "version 1 config blob layout");
 static device_config_t *settings;
 static network_snapshot_t state;
 static network_ble_status_t ble_status_snapshot;
@@ -64,12 +64,17 @@ static bool worker_started;
 #define STOP_FAILED BIT2
 static nvs_handle_t storage;
 static httpd_handle_t server;
-static bool apply_pending, refresh_pending;
+static bool apply_pending;
 static int setup_request;
 static int ble_request;
 static bool ble_initialized, ble_end_pending, ble_retry_pending, ble_testing;
 static uint64_t ble_until, ble_test_until;
 static unsigned ble_auth_failures;
+// The current BLE connection (under the state lock): protocomm's handle, whether its session is
+// authenticated, and whether the data link still has to ask for its long interval.
+static uint16_t link_handle;
+static bool link_open,link_authed,link_params_due;
+static uint64_t link_since;
 static wifi_sta_config_t ble_candidate;
 static protocomm_security2_params_t ble_security;
 static bool ble_is_data, data_paired, data_open_request;
@@ -94,11 +99,6 @@ extern const char setup_html_end[] asm("_binary_settings_page_html_end");
 static uint64_t now_ms(void) { return esp_timer_get_time() / 1000; }
 static void take(void) { xSemaphoreTake(lock, portMAX_DELAY); }
 static void give(void) { xSemaphoreGive(lock); }
-static bool has_auth(const device_config_t *cfg, unsigned p)
-{
-    if(p>=PROVIDER_ACCOUNT_COUNT) return false;
-    return p < 2 ? cfg->auth[p].access[0] != 0 : cfg->deepseek_key[0] != 0;
-}
 static esp_err_t persist(const device_config_t *cfg)
 {
     esp_err_t err = nvs_set_blob(storage, "config", cfg, sizeof(*cfg));
@@ -137,7 +137,7 @@ bool network_take_device_command(device_command_t *command)
 void network_request_refresh(void)
 {
     if (!lock) return;
-    take(); refresh_pending = true; ++data_refresh_sequence; give();
+    take(); ++data_refresh_sequence; give();
 }
 void network_toggle_setup(void)
 {
@@ -291,9 +291,13 @@ static esp_err_t data_handler(uint32_t session, const uint8_t *input, ssize_t le
 
 static void data_transport_event(void *unused, esp_event_base_t base, int32_t event, void *data)
 {
-    (void)unused; (void)base; (void)data;
+    (void)unused; (void)base;
+    if (event==PROTOCOMM_TRANSPORT_BLE_CONNECTED && data) {
+        uint16_t handle=((const protocomm_ble_event_t *)data)->conn_handle;
+        take(); link_handle=handle; link_open=true; link_authed=link_params_due=false; link_since=now_ms(); give();
+    }
     if (event==PROTOCOMM_TRANSPORT_BLE_DISCONNECTED) {
-        take(); if (ble_is_data) { state.ble_link=false; ++state.revision; } give();
+        take(); link_open=link_authed=link_params_due=false; if (ble_is_data) { state.ble_link=false; ++state.revision; } give();
     }
 }
 
@@ -348,7 +352,6 @@ static void ble_event(void *unused, network_prov_cb_event_t event, void *data)
                 if (result == ESP_OK) {
                     *settings = *next; state.wifi_configured = true;
                     snprintf(state.ssid, sizeof(state.ssid), "%s", settings->ssid);
-                    refresh_pending = true;
                 }
                 memset(next, 0, sizeof(*next)); free(next);
             }
@@ -369,6 +372,11 @@ static void ble_event(void *unused, network_prov_cb_event_t event, void *data)
 static void ble_security_event(void *unused, esp_event_base_t base, int32_t event, void *data)
 {
     (void)unused; (void)base; (void)data;
+    if (event == PROTOCOMM_SECURITY_SESSION_SETUP_OK) {
+        // A good session clears earlier failures: five spread over days (a second Mac with an old
+        // binding, a dropped handshake) closed the data service for 10 minutes.
+        take(); ble_auth_failures=0; link_authed=true; link_params_due=ble_is_data && !state.data_enrollment; give();
+    }
     if (event == PROTOCOMM_SECURITY_SESSION_INVALID_SECURITY_PARAMS ||
         event == PROTOCOMM_SECURITY_SESSION_CREDENTIALS_MISMATCH) {
         take(); if (++ble_auth_failures >= 5) {
@@ -385,6 +393,8 @@ static esp_err_t close_ble(void)
         if(err!=ESP_OK)return err;
         ble_initialized = false;
     }
+    // Stopping the manager drops any connection without a disconnect event.
+    take(); link_open=link_authed=link_params_due=false; give();
     ble_advertising_configure(false);
     free((void *)ble_security.salt); free((void *)ble_security.verifier);
     memset(&ble_security, 0, sizeof(ble_security));
@@ -571,7 +581,7 @@ static bool read_string(const cJSON *parent, const char *key, char *dest, size_t
 
 esp_err_t network_apply_config_json(const char *body)
 {
-    if (!lock || !body || strlen(body) > RESPONSE_SIZE) return ESP_ERR_INVALID_ARG;
+    if (!lock || !body || strlen(body) > CONFIG_JSON_MAX) return ESP_ERR_INVALID_ARG;
     take(); bool active = state.setup_active; give();
     if (!active) return ESP_ERR_INVALID_STATE;
     device_config_t *next = malloc(sizeof(*next));
@@ -579,6 +589,9 @@ esp_err_t network_apply_config_json(const char *body)
     cJSON *json = cJSON_ParseWithOpts(body, NULL, true);
     take(); *next = *settings;
     bool valid = cJSON_IsObject(json);
+    // The board no longer stores account credentials: refuse them rather than drop them silently.
+    for (const char *const *k = (const char *const[]){"codex", "claude", "deepseek", NULL}; *k; ++k)
+        if (cJSON_GetObjectItemCaseSensitive(json, *k)) valid = false;
     const cJSON *wifi = cJSON_GetObjectItemCaseSensitive(json, "wifi");
     if (wifi) {
         char previous[33]; strcpy(previous, next->ssid);
@@ -595,33 +608,10 @@ esp_err_t network_apply_config_json(const char *body)
         if (!cJSON_IsNumber(period) || period->valuedouble < 60 || period->valuedouble > 3600 || floor(period->valuedouble) != period->valuedouble) valid = false;
         else next->interval_seconds = period->valueint;
     }
-    const char *names[] = {"codex", "claude"};
-    for (unsigned i = 0; i < 2; ++i) {
-        const cJSON *p = cJSON_GetObjectItemCaseSensitive(json, names[i]);
-        if (!p) continue;
-        if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(p, "clear"))) memset(&next->auth[i], 0, sizeof(next->auth[i]));
-        valid = valid && cJSON_IsObject(p) &&
-            read_string(p, "access_token", next->auth[i].access, sizeof(next->auth[i].access), true) &&
-            read_string(p, "refresh_token", next->auth[i].refresh, sizeof(next->auth[i].refresh), true) &&
-            read_string(p, "account_id", next->auth[i].account, sizeof(next->auth[i].account), true) &&
-            read_string(p, "client_id", next->auth[i].client, sizeof(next->auth[i].client), true);
-    }
-    const cJSON *deepseek = cJSON_GetObjectItemCaseSensitive(json, "deepseek");
-    if (deepseek) {
-        if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(deepseek, "clear"))) next->deepseek_key[0] = 0;
-        valid = valid && cJSON_IsObject(deepseek) && read_string(deepseek, "api_key", next->deepseek_key, sizeof(next->deepseek_key), true);
-    }
     esp_err_t result = ESP_ERR_INVALID_ARG;
     if (valid) {
         result = persist(next);
-        if (result == ESP_OK) {
-            for (unsigned i = 0; i < PROVIDER_ACCOUNT_COUNT; ++i) {
-                bool changed = i < 2 ? strcmp(settings->auth[i].access, next->auth[i].access) ||
-                    strcmp(settings->auth[i].account, next->auth[i].account) : strcmp(settings->deepseek_key, next->deepseek_key);
-                if (changed) usage_record_init(&state.providers[i]);
-            }
-            *settings = *next; apply_pending = true; refresh_pending = true;
-        }
+        if (result == ESP_OK) { *settings = *next; apply_pending = true; }
     }
     give();
     cJSON_Delete(json); memset(next, 0, sizeof(*next)); free(next);
@@ -631,7 +621,7 @@ esp_err_t network_apply_config_json(const char *body)
 static esp_err_t config_handler(httpd_req_t *req)
 {
     if (!authorized(req)) return ESP_OK;
-    if (req->content_len <= 0 || req->content_len > RESPONSE_SIZE)
+    if (req->content_len <= 0 || req->content_len > CONFIG_JSON_MAX)
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Configuration too large");
     char *body = calloc(1, req->content_len + 1);
     if (!body) return ESP_ERR_NO_MEM;
@@ -644,7 +634,7 @@ static esp_err_t config_handler(httpd_req_t *req)
     esp_err_t result = network_apply_config_json(body);
     memset(body, 0, req->content_len); free(body);
     if (result != ESP_OK) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid configuration or storage error");
-    return send_json(req, cJSON_Parse("{\"saved\":true,\"message\":\"配置已保存，正在连接并读取用量\"}"));
+    return send_json(req, cJSON_Parse("{\"saved\":true,\"message\":\"配置已保存，正在连接 Wi-Fi\"}"));
 }
 
 static esp_err_t scan_handler(httpd_req_t *req)
@@ -723,124 +713,6 @@ static void open_setup(bool enabled)
     }
 }
 
-typedef struct { char *body; size_t used; bool overflow; int retry_after; } http_response_t;
-static esp_err_t http_event(esp_http_client_event_t *event)
-{
-    http_response_t *r = event->user_data;
-    if (event->event_id == HTTP_EVENT_ON_DATA) {
-        if (event->data_len < 0 || r->used + event->data_len > RESPONSE_SIZE) { r->overflow = true; return ESP_FAIL; }
-        memcpy(r->body + r->used, event->data, event->data_len); r->used += event->data_len; r->body[r->used] = 0;
-    } else if (event->event_id == HTTP_EVENT_ON_HEADER && !strcasecmp(event->header_key, "Retry-After")) {
-        char *end; long seconds = strtol(event->header_value, &end, 10);
-        if (!*end && seconds >= 0 && seconds <= 86400) r->retry_after = (int)seconds;
-    }
-    return ESP_OK;
-}
-
-static int https_request(const char *url, const char *token, const char *account,
-                         const char *post, bool claude, http_response_t *response)
-{
-    response->body = calloc(1, RESPONSE_SIZE + 1);
-    if (!response->body) return -1;
-    esp_http_client_config_t cfg = {.url = url, .event_handler = http_event, .user_data = response,
-        .crt_bundle_attach = esp_crt_bundle_attach, .timeout_ms = 12000,
-        .buffer_size = 2048, .buffer_size_tx = 12288, .disable_auto_redirect = true,
-        .user_agent = "EPaperUsageMonitor/0.3"};
-    esp_http_client_handle_t client = esp_http_client_init(&cfg);
-    if (!client) return -1;
-    if (token && token[0]) {
-        char *authorization = malloc(strlen(token) + 8);
-        if (!authorization) { esp_http_client_cleanup(client); return -1; }
-        sprintf(authorization, "Bearer %s", token);
-        esp_http_client_set_header(client, "Authorization", authorization); free(authorization);
-    }
-    esp_http_client_set_header(client, "Accept", "application/json");
-    if (account && account[0]) esp_http_client_set_header(client, "ChatGPT-Account-ID", account);
-    if (claude) esp_http_client_set_header(client, "anthropic-beta", "oauth-2025-04-20");
-    if (post) {
-        esp_http_client_set_method(client, HTTP_METHOD_POST);
-        esp_http_client_set_header(client, "Content-Type", "application/json");
-        esp_http_client_set_post_field(client, post, strlen(post));
-    }
-    esp_err_t err = esp_http_client_perform(client);
-    int status = err == ESP_OK && !response->overflow ? esp_http_client_get_status_code(client) : -1;
-    esp_http_client_cleanup(client); return status;
-}
-
-static bool refresh_auth(unsigned provider, provider_auth_t *auth)
-{
-    if (!auth->refresh[0] || !auth->client[0]) return false;
-    const char *url = provider == PROVIDER_CODEX ? "https://auth.openai.com/oauth/token" : "https://console.anthropic.com/v1/oauth/token";
-    cJSON *json = cJSON_CreateObject();
-    cJSON_AddStringToObject(json, "grant_type", "refresh_token");
-    cJSON_AddStringToObject(json, "refresh_token", auth->refresh);
-    cJSON_AddStringToObject(json, "client_id", auth->client);
-    char *body = cJSON_PrintUnformatted(json); cJSON_Delete(json);
-    if (!body) return false;
-    http_response_t response = {0};
-    int status = https_request(url, NULL, NULL, body, false, &response);
-    memset(body, 0, strlen(body)); free(body);
-    bool ok = false;
-    if (status == 200) {
-        cJSON *tokens = cJSON_Parse(response.body);
-        const cJSON *access = cJSON_GetObjectItemCaseSensitive(tokens, "access_token");
-        const cJSON *refresh = cJSON_GetObjectItemCaseSensitive(tokens, "refresh_token");
-        if (cJSON_IsString(access) && access->valuestring[0] && strlen(access->valuestring) < sizeof(auth->access) &&
-            (!refresh || (cJSON_IsString(refresh) && strlen(refresh->valuestring) < sizeof(auth->refresh)))) {
-            take();
-            // Do not overwrite credentials if the user replaced them during this request.
-            if (!strcmp(settings->auth[provider].refresh, auth->refresh)) {
-                strcpy(auth->access, access->valuestring);
-                if (refresh) strcpy(auth->refresh, refresh->valuestring);
-                settings->auth[provider] = *auth;
-                // Keep a rotated token in memory even if flash storage temporarily fails.
-                ok = true;
-                if (persist(settings) != ESP_OK) ESP_LOGE(TAG, "Credential renewal could not be persisted");
-            }
-            give();
-        }
-        cJSON_Delete(tokens);
-    }
-    if (response.body) { memset(response.body, 0, response.used); free(response.body); }
-    return ok;
-}
-
-static unsigned fetch_usage(unsigned provider)
-{
-    if(provider>=PROVIDER_ACCOUNT_COUNT) return 0;
-    provider_auth_t *auth = calloc(1, sizeof(*auth));
-    if (!auth) return 300;
-    take();
-    if (provider < 2) *auth = settings->auth[provider];
-    else strcpy(auth->access, settings->deepseek_key);
-    give();
-    if (!auth->access[0]) { free(auth); return 0; }
-    const char *urls[] = {"https://chatgpt.com/backend-api/wham/usage",
-                          "https://api.anthropic.com/api/oauth/usage", "https://api.deepseek.com/user/balance"};
-    http_response_t response = {0};
-    int status = https_request(urls[provider], auth->access, auth->account, NULL, provider == PROVIDER_CLAUDE, &response);
-    if (status == 401 && provider < 2 && refresh_auth(provider, auth)) {
-        free(response.body); memset(&response, 0, sizeof(response));
-        status = https_request(urls[provider], auth->access, auth->account, NULL, provider == PROVIDER_CLAUDE, &response);
-    }
-    usage_record_t fresh;
-    bool decoded = status == 200 && usage_decode(provider, response.body, time(NULL), &fresh);
-    take();
-    // Tokens changed by the portal invalidate this in-flight response.
-    const char *current = provider < 2 ? settings->auth[provider].access : settings->deepseek_key;
-    if (!strcmp(current, auth->access) && (provider != PROVIDER_CODEX || !strcmp(settings->auth[provider].account, auth->account))) {
-        usage_record_t *record = &state.providers[provider];
-        if (decoded) *record = fresh;
-        else record->status = status == 401 ? USAGE_AUTH_ERROR : (status == 403 ? USAGE_ACCESS_DENIED : (status == 429 ? USAGE_RATE_LIMITED : (status == 200 ? USAGE_BAD_RESPONSE : USAGE_NETWORK_ERROR)));
-        record->configured = true; record->http_status = status; ++state.revision;
-    }
-    give();
-    ESP_LOGI(TAG, "EPAPER_USAGE %s http=%d decoded=%d", usage_provider_name(provider), status, decoded);
-    unsigned retry = status == 429 ? (unsigned)(response.retry_after > 900 ? response.retry_after : 900) : (decoded ? 0 : 300);
-    free(response.body); memset(auth, 0, sizeof(*auth)); free(auth);
-    return retry;
-}
-
 static void apply_wifi(void)
 {
     wifi_config_t wifi = {0};
@@ -850,11 +722,6 @@ static void apply_wifi(void)
     snprintf(state.ssid, sizeof(state.ssid), "%s", settings->ssid);
     state.wifi_configured = settings->ssid[0] != 0;
     state.interval_seconds = settings->interval_seconds;
-    for (unsigned i = 0; i < PROVIDER_ACCOUNT_COUNT; ++i) {
-        state.providers[i].configured = has_auth(settings, i);
-        if (!state.providers[i].configured) usage_record_init(&state.providers[i]);
-        else if (!state.providers[i].has_data) state.providers[i].status = USAGE_WAITING;
-    }
     ++state.revision; give();
     wifi.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
     wifi.sta.threshold.authmode = wifi.sta.password[0] ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
@@ -882,12 +749,9 @@ void network_resume(void)
 static void network_task(void *unused)
 {
     (void)unused;
-    uint64_t due[PROVIDER_COUNT] = {0}, last[PROVIDER_COUNT] = {0}, blocked[PROVIDER_COUNT] = {0};
-    unsigned failures[PROVIDER_COUNT] = {0};
     uint64_t retry_at = 0;
     unsigned reconnect_delay = 2;
-    ble_recovery_t recovery={0};uint64_t next_ble_probe=0;
-    const unsigned minimum[] = {60, 300, 300};
+    ble_recovery_t recovery={0};uint64_t next_ble_probe=0,params_check=0;uint16_t params_handle=0;
     for (;;) {
         if (xEventGroupGetBits(shutdown_events) & STOP_REQUEST) {
             esp_err_t ble_result=close_ble(), web_result=ESP_OK;
@@ -904,11 +768,11 @@ static void network_task(void *unused)
             take();bool resume_wifi=!state.data_mode;give();
             if(resume_wifi)esp_wifi_start();
         }
-        take(); bool apply = apply_pending, refresh = refresh_pending;
+        take(); bool apply = apply_pending;
         int setup = setup_request, ble = ble_request;
         bool ended = ble_end_pending, retry = ble_retry_pending, testing = ble_testing, data_open=data_open_request;
-        apply_pending = refresh_pending = ble_retry_pending = data_open_request = false; setup_request = ble_request = 0; give();
-        if (apply) { apply_wifi(); memset(due, 0, sizeof(due)); memset(blocked, 0, sizeof(blocked)); retry_at = 0; }
+        apply_pending = ble_retry_pending = data_open_request = false; setup_request = ble_request = 0; give();
+        if (apply) { apply_wifi(); retry_at = 0; }
         if (setup) {
             if (setup > 0 && ble_initialized) { close_ble(); if (testing) apply_wifi(); }
             open_setup(setup > 0);
@@ -951,6 +815,26 @@ static void network_task(void *unused)
             if (testing || test_timeout) { apply_wifi(); retry_at = 0; }
             if (test_timeout) { take(); state.ble_status = 3; ++state.revision; give(); }
         }
+        take(); bool link=link_open, authed=link_authed, params=link_params_due; uint16_t handle=link_handle;
+        uint64_t since=link_since; bool bound_data=ble_is_data && !state.data_enrollment; link_params_due=false; give();
+        // The Mac keeps the data link all day: ask for a long interval once it is authenticated
+        // (the central's default 15-30 ms woke the radio 30-60 times a second for a 30 s keep-alive).
+        if (params && ble_initialized) {
+            int rc=ble_transport_request_data_params(handle); params_handle=handle; params_check=now+6000;
+            ESP_LOGI(TAG,"EPAPER_BLE_PARAMS request rc=%d",rc);
+        }
+        if (params_check && now>=params_check) {
+            uint16_t p[3]; params_check=0;
+            if (ble_initialized && ble_transport_params(params_handle,p))
+                ESP_LOGI(TAG,"EPAPER_BLE_PARAMS interval_us=%u latency=%u timeout_ms=%u",(unsigned)p[0]*1250,p[1],(unsigned)p[2]*10);
+        }
+        // A client that never authenticates must not hold the only connection (advertising stops
+        // and the Mac cannot reach the board). Pairing windows and Wi-Fi setup are exempt.
+        if (link && !authed && bound_data && ble_initialized && now>=since+30000) {
+            take(); link_open=false; give();
+            int rc=ble_transport_terminate(handle);
+            ESP_LOGW(TAG,"EPAPER_BLE unauthenticated link closed rc=%d",rc);
+        }
         if(now>=next_ble_probe){
             next_ble_probe=now+1000;
             ble_transport_probe_t transport={0};
@@ -964,6 +848,7 @@ static void network_task(void *unused)
             bool allowed=ble_initialized && ble_is_data && !state.data_enrollment && data_paired &&
                 !ble_testing && now>=data_block_until && !(xEventGroupGetBits(shutdown_events)&STOP_REQUEST);
             if(transport.synced && !transport.connections && state.ble_link){state.ble_link=false;ble_status_snapshot.authenticated=false;++state.revision;}
+            if(transport.synced && !transport.connections && now>=link_since+2000)link_open=link_authed=link_params_due=false;
             give();
             bool due=ble_recovery_due(&recovery,now,allowed,transport.advertising,transport.connections);
             if((due || requested) && allowed && !transport.connections){
@@ -990,22 +875,6 @@ static void network_task(void *unused)
             take();
             if (state.clock_ready != clock_ready) { state.clock_ready = clock_ready; ++state.revision; }
             give();
-            if (clock_ready && !snapshot.data_mode) for (unsigned i = 0; i < PROVIDER_ACCOUNT_COUNT; ++i) {
-                if (!snapshot.providers[i].configured) continue;
-                if (refresh && last[i] + minimum[i]*1000 < due[i]) due[i] = last[i] + minimum[i]*1000;
-                now = now_ms();
-                if (now < due[i] || now < blocked[i]) continue;
-                unsigned backoff = fetch_usage(i);
-                last[i] = now_ms();
-                unsigned interval = snapshot.interval_seconds > minimum[i] ? snapshot.interval_seconds : minimum[i];
-                if (backoff) {
-                    if (failures[i] < 4) ++failures[i];
-                    unsigned exponential = 60U << failures[i];
-                    if (exponential > backoff) backoff = exponential;
-                    blocked[i] = last[i] + (uint64_t)backoff * 1000;
-                } else { failures[i] = 0; blocked[i] = 0; }
-                due[i] = last[i] + (uint64_t)interval * 1000;
-            }
         }
         vTaskDelay(pdMS_TO_TICKS(NETWORK_POLL_MS));
     }
@@ -1030,8 +899,24 @@ esp_err_t network_start(void)
     // never loaded, merged, exported or used to replace a hub-provided result.
     size_t key_size=sizeof(data_key); if (nvs_get_str(storage,"ble_key",data_key,&key_size)!=ESP_OK) data_key[0]=0;
     uint8_t paired=0; nvs_get_u8(storage,"ble_paired",&paired); data_paired=paired==1;
-    size_t size = sizeof(*settings);
-    if (nvs_get_blob(storage, "config", settings, &size) != ESP_OK || size != sizeof(*settings) || settings->version != CONFIG_VERSION) {
+    size_t size = 0;
+    bool loaded = false;
+    if (nvs_get_blob(storage, "config", NULL, &size) == ESP_OK && size == sizeof(*settings)) {
+        loaded = nvs_get_blob(storage, "config", settings, &size) == ESP_OK && settings->version == CONFIG_VERSION;
+    } else if (size == sizeof(legacy_config_v1_t)) {
+        legacy_config_v1_t *old = malloc(sizeof(*old));
+        if (!old) return ESP_ERR_NO_MEM;
+        if (nvs_get_blob(storage, "config", old, &size) == ESP_OK && old->base.version == 1) {
+            *settings = old->base; settings->version = CONFIG_VERSION;
+            settings->ssid[32] = settings->password[64] = settings->ap_password[16] = settings->setup_code[8] = 0;
+            loaded = true;
+            // On failure the old blob stays and the migration runs again at the next start.
+            err = persist(settings);
+            ESP_LOGI(TAG, "EPAPER_CONFIG migrated v1 -> v2 (account tokens dropped) result=%d", err);
+        }
+        memset(old, 0, sizeof(*old)); free(old);
+    }
+    if (!loaded) {
         memset(settings, 0, sizeof(*settings)); settings->version = CONFIG_VERSION; settings->interval_seconds = 300;
         snprintf(settings->ap_password, sizeof(settings->ap_password), "%08lx%08lx", (unsigned long)esp_random(), (unsigned long)esp_random());
         snprintf(settings->setup_code, sizeof(settings->setup_code), "%08lx", (unsigned long)esp_random());
@@ -1055,11 +940,7 @@ esp_err_t network_start(void)
     snprintf(state.data_name, sizeof(state.data_name), "EPaper_%02X%02X%02X", mac[3], mac[4], mac[5]);
     memcpy(state.ap_password, settings->ap_password, sizeof(state.ap_password));
     memcpy(state.setup_code, settings->setup_code, sizeof(state.setup_code));
-    for (unsigned i = 0; i < PROVIDER_COUNT; ++i) {
-        usage_record_init(&state.providers[i]);
-        state.providers[i].configured = has_auth(settings, i);
-        if (state.providers[i].configured) state.providers[i].status = USAGE_WAITING;
-    }
+    for (unsigned i = 0; i < PROVIDER_COUNT; ++i) usage_record_init(&state.providers[i]);
     state.wifi_configured = settings->ssid[0] != 0;
     snprintf(state.ssid, sizeof(state.ssid), "%s", settings->ssid);
     state.interval_seconds = settings->interval_seconds;

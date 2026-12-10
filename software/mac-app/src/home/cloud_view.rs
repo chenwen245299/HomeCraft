@@ -26,7 +26,7 @@ impl Home {
         ui.horizontal(|ui| {
             ui.label(RichText::new("iCloud Drive").font(bold(17.)).color(t.ink));
             if state.cloud.busy {
-                ui.add(egui::Spinner::new().size(14.));
+                theme::spinner(ui, 14.);
             }
             let text = if state.cloud.busy {
                 "同步中…"

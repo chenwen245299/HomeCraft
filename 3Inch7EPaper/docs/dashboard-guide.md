@@ -133,7 +133,7 @@ idf.py -p /dev/cu.usbmodem14201 app-flash
 - [网页便捷配网备选设计（部分尚未实现）](wifi-provisioning-design.md)
 - [上游驱动与字体来源](../THIRD_PARTY.md)
 
-`3Inch7EPaper/main/board.c` 管理共享 I²C、SHTC3、QMI8658、PMU 按键和屏幕供电，`3Inch7EPaper/main/controls.c` 负责按键手势与方向滤波，`3Inch7EPaper/main/main.c` 管理任务、交互和刷新，`3Inch7EPaper/main/dashboard.c` 绘制横竖屏页面。`3Inch7EPaper/main/network.c` 负责独立联网、配网与凭据，`3Inch7EPaper/main/usage.c` 解析用量，`software/tools/configure_device.py` 用于一次性 USB 配置。GPIO39 用于音乐功放；音频/IMU 定义冲突仍记录，当前固件通过 I²C 轮询 IMU，不启用其 GPIO39 中断。
+`3Inch7EPaper/main/board.c` 管理共享 I²C、SHTC3、QMI8658、PMU 按键和屏幕供电，`3Inch7EPaper/main/controls.c` 负责按键手势与方向滤波，`3Inch7EPaper/main/main.c` 管理任务、交互和刷新，`3Inch7EPaper/main/dashboard.c` 绘制横竖屏页面。`3Inch7EPaper/main/network.c` 负责蓝牙数据链路与 Wi-Fi 配网（0.2.43 起不保存账户凭据、不在板端查询用量），`3Inch7EPaper/main/usage.c` 解析 Mac 下发的用量，`software/tools/configure_device.py` 用于一次性 USB Wi-Fi 设置。GPIO39 用于音乐功放；音频/IMU 定义冲突仍记录，当前固件通过 I²C 轮询 IMU，不启用其 GPIO39 中断。
 
 ## 验证与预览
 

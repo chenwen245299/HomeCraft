@@ -36,8 +36,6 @@ void usage_record_init(usage_record_t *record);
 bool usage_decode(provider_id_t provider, const char *json, int64_t now, usage_record_t *out);
 const char *usage_provider_name(provider_id_t provider);
 const char *usage_record_name(provider_id_t provider, const usage_record_t *record);
-unsigned usage_overview_select(const usage_record_t *records, unsigned count, int day,
-                               int64_t now, unsigned *selected, unsigned capacity);
 const char *usage_status_text(usage_status_t status);
 // Credential-free, compact BLE snapshot. Whitelisted fields only, <= 480 bytes.
 bool usage_packet_decode(const char *json, provider_id_t *provider, usage_record_t *out);

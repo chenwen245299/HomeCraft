@@ -5,6 +5,8 @@
 #define ENV_SAMPLE_MS 30000U
 #define IMU_SAMPLE_MS 1000U
 #define POWER_SOURCE_POLL_MS 100U
+// Key scan while a key is down or a click sequence is open; idle keys wait for BOOT's interrupt
+// and the PMU key flags read on the power tick.
 #define INPUT_POLL_MS 10U
 #define DASHBOARD_POLL_MS 100U
 #define NETWORK_POLL_MS 1000U

@@ -1,7 +1,7 @@
 //! Climate presentation: one set of values, one timestamp, diagnostics on demand.
 use super::{
     icons::{self, Icon},
-    theme::{Tokens, bold, font},
+    theme::{self, Tokens, bold, font},
 };
 use crate::{backend::State, usage};
 use eframe::egui::{self, Align2, Rect, RichText, Sense, Stroke};
@@ -270,9 +270,7 @@ pub fn icon_button(
             ui.painter().rect_filled(rect, 8, t.field);
         }
         if busy {
-            egui::Spinner::new()
-                .color(t.accent)
-                .paint_at(ui, rect.shrink(6.));
+            theme::spinner_at(ui, rect.shrink(6.), t.accent);
         } else {
             icons::draw(
                 ui.painter(),

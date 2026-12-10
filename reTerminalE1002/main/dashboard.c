@@ -46,6 +46,11 @@ static void header(color_canvas_t *c,const dashboard_state_t *s){
  rule(c,16,34,768);
 }
 static bool stale(const usage_record_t *r,int64_t now){return r->has_data&&(r->status!=USAGE_OK||now-r->fetched_at>900);}
+static const char *service_note(const usage_record_t *r,int64_t now){
+ if(!r->configured)return "等待同步";
+ if(r->status!=USAGE_OK)return usage_status_text(r->status);
+ return stale(r,now)?"旧数据":NULL;
+}
 // One grid for the three services and the totals below: three rows per card, values right-aligned.
 // Three equal cards at DeepSeek's width (its title needs it); the todo/poem column on the right gives up the room.
 static const int CX[]={16,204,392},CW[]={174,174,174};
@@ -59,6 +64,8 @@ static void row(color_canvas_t *c,int x,int w,int y,const char *label,const char
  text(c,x,y,label,&text18,INK_BLACK);right(c,x+w,y+dy,value,f,ink);}
 static void codex_card(color_canvas_t *c,int x,int w,const dashboard_state_t *s,int day){
  usage_record_t r=s->usage[0];char b[48];
+ const char *note=service_note(&r,s->now);
+ if(!r.has_data||r.status!=USAGE_OK)usage_record_init(&r);
  for(int i=0;i<2;++i)if(r.windows[i].reset_at>0&&r.windows[i].reset_at<=s->now)r.windows[i].remaining_tenths=-1;
  int five=r.windows[0].remaining_tenths,week=r.windows[1].remaining_tenths;
  if(five<0)snprintf(b,sizeof(b),"--");else snprintf(b,sizeof(b),"%d%%",(five+5)/10);
@@ -68,7 +75,7 @@ static void codex_card(color_canvas_t *c,int x,int w,const dashboard_state_t *s,
  else{int pw=color_text_width("%",&digits28);right(c,x+w,ROW1_Y+8+(int)digits40.baseline-(int)digits28.baseline,"%",&digits28,quota_ink(five));
   snprintf(b,sizeof(b),"%d",(five+5)/10);right(c,x+w-pw,ROW1_Y+8,b,&digits40,quota_ink(five));}
  // The reset time sits left of the big value, after a clock icon, on the value's centre line.
- if(stale(&r,s->now))text(c,x,ROW1_Y+NOTE_DY,"旧数据",&text14,INK_RED);
+ if(note)text(c,x,ROW1_Y+NOTE_DY,note,&text14,INK_RED);
  else if(five>=0&&r.windows[0].reset_at>s->now){time_t t=r.windows[0].reset_at+8*3600;struct tm d;gmtime_r(&t,&d);char at[8];snprintf(at,sizeof(at),"%02d:%02d",d.tm_hour,d.tm_min);
   color_icon(c,ICON_CLOCK,x,ROW1_Y+NOTE_DY+CLOCK_DY);text(c,x+16,ROW1_Y+NOTE_DY,at,&text14,INK_BLACK);}
  bar(c,x,ROW1_Y+58,w,8,five);
@@ -79,8 +86,10 @@ static void codex_card(color_canvas_t *c,int x,int w,const dashboard_state_t *s,
 }
 static void token_card(color_canvas_t *c,int x,int w,const dashboard_state_t *s,int provider,int day,int accent){
  const usage_record_t *r=&s->usage[provider];char b[48];
+ const char *note=service_note(r,s->now);usage_record_t empty;
+ if(!r->has_data||r->status!=USAGE_OK){usage_record_init(&empty);r=&empty;}
  num(b,sizeof(b),r->token_day==day?r->daily_tokens:-1);row(c,x,w,LABEL1_Y,"今日",b,&digits40,ROW1_Y+8-LABEL1_Y,INK_BLACK);
- if(stale(r,s->now))text(c,x+color_text_width("今日",&text18)+8,LABEL1_Y+3,"旧数据",&text14,INK_RED);
+ if(note)text(c,x+color_text_width("今日",&text18)+8,LABEL1_Y+3,note,&text14,INK_RED);
  color_fill(c,x,ROW1_Y+61,w,2,accent);
  num(b,sizeof(b),r->token_week==usage_week_start(day)?r->weekly_tokens:-1);row(c,x,w,ROW2_Y,"本周",b,&bold24,-4,INK_BLACK);
  num(b,sizeof(b),r->token_month==usage_month_start(day)?r->monthly_tokens:-1);row(c,x,w,ROW3_Y,"本月",b,&bold24,-4,INK_BLACK);
@@ -196,8 +205,9 @@ static void details(color_canvas_t *c,const dashboard_state_t *s,int day){
  static const char *labels[]={"今日","本周","本月"};char b[100];
  text(c,16,44,"用量明细",&bold20,INK_BLACK);
  for(int j=0;j<3;++j)right(c,474+j*145,48,labels[j],&text16,INK_BLUE);
- for(int p=0;p<5;++p){const usage_record_t *r=&s->usage[p];int y=84+p*62;color_logo(c,p,16,y+2);
+ for(int p=0;p<5;++p){const usage_record_t *r=&s->usage[p];usage_record_t empty;int y=84+p*62;color_logo(c,p,16,y+2);
   text(c,48,y,p==4?"DeepSeek Harness":p==2?"DeepSeek API":usage_record_name(p,r),&bold20,INK_BLACK);
+  if(!r->has_data||r->status!=USAGE_OK){usage_record_init(&empty);r=&empty;}
   int64_t values[]={r->token_day==day?r->daily_tokens:-1,r->token_week==usage_week_start(day)?r->weekly_tokens:-1,r->token_month==usage_month_start(day)?r->monthly_tokens:-1};
   for(int j=0;j<3;++j){num(b,sizeof(b),values[j]);right(c,474+j*145,y,b,&text20,INK_BLACK);}
   if(p==0){char tokens[24],used[20];bool yesterday=r->yesterday_day==usage_previous_day(day);num(tokens,sizeof(tokens),yesterday?r->yesterday_tokens:-1);if(yesterday&&r->yesterday_week_used_tenths>=0)snprintf(used,sizeof(used),"%d%%",(r->yesterday_week_used_tenths+5)/10);else snprintf(used,sizeof(used),"--");snprintf(b,sizeof(b),"昨日 %s · 周已用 %s",tokens,used);text(c,48,y+30,b,&text16,INK_BLACK);}
@@ -220,8 +230,8 @@ void dashboard_render(color_canvas_t *c,const dashboard_state_t *s){
  if(s->page==HOMECRAFT_PAGE_USAGE){details(c,s,day);return;}
  // Three primary services on one grid; HomeCraft stays the data hub.
  static const char *names[]={"Codex","Argus","DeepSeek"};static const int providers[]={0,3,4};
- for(int i=0;i<3;++i){int x=CX[i];color_logo(c,providers[i],x,44);text(c,x+28,46,names[i],&bold16,INK_BLACK);
-  if(i==2)text(c,x+28+color_text_width(names[i],&bold16)+4,48,"Harness",&text14,INK_BLACK);
+ for(int i=0;i<3;++i){int x=CX[i],title_x=x+(i==2?24:28);color_logo(c,providers[i],x,44);text(c,title_x,46,names[i],&bold16,INK_BLACK);
+  if(i==2)text(c,title_x+color_text_width(names[i],&bold16)+4,48,"Harness",&text14,INK_BLACK);
   if(i==0)codex_card(c,x,CW[i],s,day);else token_card(c,x,CW[i],s,providers[i],day,i==1?INK_RED:INK_BLUE);
   if(i<2)color_fill(c,x+CW[i]+GUTTER,46,1,CARD_BOTTOM-46,INK_BLACK);}
  rule(c,16,CARD_BOTTOM+8,CLIMATE_EDGE-16);totals(c,s,day);

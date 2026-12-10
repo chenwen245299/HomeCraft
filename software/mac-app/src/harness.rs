@@ -998,6 +998,51 @@ fn reading(days: &BTreeMap<NaiveDate, Day>, today: NaiveDate, origin: Origin) ->
     r.packet.encode()?;
     Ok(r)
 }
+/// Keys of the call records that the local caches still reference. Building the set parses
+/// both caches (tens of megabytes each); every 30 s read did that although the files change
+/// far less often. Rebuilt only when one of the cache files changes.
+fn referenced_keys(root: &Path) -> std::sync::Arc<HashSet<String>> {
+    type Memo = Option<(
+        PathBuf,
+        Vec<Option<crate::cloud::Stamp>>,
+        std::sync::Arc<HashSet<String>>,
+    )>;
+    static MEMO: OnceLock<Mutex<Memo>> = OnceLock::new();
+    let stamps = crate::cloud::cache_stamps(root, DEVICE_CACHES);
+    let memo = MEMO.get_or_init(|| Mutex::new(None));
+    if let Ok(memo) = memo.lock()
+        && let Some((path, old, keys)) = memo.as_ref()
+        && path == root
+        && *old == stamps
+    {
+        return keys.clone();
+    }
+    let keys = std::sync::Arc::new(
+        load_devices(root)
+            .into_iter()
+            .chain(crate::cloud::cached_harness(root))
+            .filter_map(|d| d.ledger)
+            .flat_map(|l| {
+                l.calls
+                    .iter()
+                    .filter(|c| !c.usage_time)
+                    .map(|c| c.key.clone())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<HashSet<_>>(),
+    );
+    if let Ok(mut memo) = memo.lock() {
+        *memo = Some((root.to_owned(), stamps, keys.clone()));
+    }
+    keys
+}
+/// Every local cache `referenced_keys` may read: this Mac's device cache and the cloud cache.
+const DEVICE_CACHES: &[&str] = &[
+    ".harness-devices-v4.json",
+    ".harness-devices-v3.json",
+    ".harness-devices-v2.json",
+    ".harness-devices.json",
+];
 pub async fn collect(root: &Path) -> Reading {
     let root = root.to_owned();
     tokio::task::spawn_blocking(move || {
@@ -1025,18 +1070,7 @@ pub async fn collect(root: &Path) -> Reading {
             // Old clients can publish an import date in the current period for an
             // original call from a previous month. Keep only the referenced original
             // evidence needed to correct those keys; these are still local observations.
-            let referenced = load_devices(&root)
-                .into_iter()
-                .chain(crate::cloud::cached_harness(&root))
-                .filter_map(|d| d.ledger)
-                .flat_map(|l| {
-                    l.calls
-                        .iter()
-                        .filter(|c| !c.usage_time)
-                        .map(|c| c.key.clone())
-                        .collect::<Vec<_>>()
-                })
-                .collect::<HashSet<_>>();
+            let referenced = referenced_keys(&root);
             let ledger = if referenced.is_empty() {
                 scan(&sessions, &mut cache, today)?
             } else {

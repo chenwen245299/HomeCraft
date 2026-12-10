@@ -24,7 +24,7 @@ typedef struct {
  bool privacy; // picture only, toggled by double-clicking the right key
 } dashboard_state_t;
 void dashboard_render(color_canvas_t *c,const dashboard_state_t *s);
-// Today/week/month totals as shown (-1 unknown): HomeCraft's for matching periods, else the sum of packets.
+// Today/week/month totals as shown (-1 unknown): HomeCraft's for matching periods, else unknown; never sum provider packets.
 void dashboard_totals(const dashboard_state_t *s,int day,int64_t out[3]);
 int quota_ink(int remaining_tenths);
 // Voltage-based estimate (percent, bars 0..4); -1 when no battery reading. Not a calibrated state of charge.

@@ -96,6 +96,9 @@ struct Memo {
     reproduced: Mutex<Option<(i64, u8, bool)>>,
     /// Per-date totals; independent of the ledger's day, version and conflict flag.
     days: OnceLock<std::result::Result<BTreeMap<NaiveDate, Day>, String>>,
+    /// Whether any record spans days (`through`); a pure function of the records. Every
+    /// window update and BLE pass asked this several times over tens of thousands of calls.
+    ambiguous: OnceLock<bool>,
     /// Recent `merge` results with other record sets, most recent last.
     merged: Mutex<Vec<Merged>>,
     /// Recent `periods` results that start with this ledger, most recent last.
@@ -454,7 +457,11 @@ impl Ledger {
             })
     }
     pub fn ambiguous(&self) -> bool {
-        self.calls.iter().any(|c| c.through.is_some())
+        *self
+            .calls
+            .memo
+            .ambiguous
+            .get_or_init(|| self.calls.iter().any(|c| c.through.is_some()))
     }
     pub fn legacy(&self) -> Result<Self> {
         let mut result = Self::new(

@@ -468,14 +468,18 @@ impl Catalog {
         // A Harness observation carries megabytes of call records. A newer read time alone
         // must not rewrite and re-upload them every refresh, nor make every other Mac read
         // them again: keep the stored observation until anything but its read time changes,
-        // the day turns, or it is an hour old.
+        // the day turns, or it is an hour old. Other summaries are small, but the same 30 s
+        // read-time bump rewrote and uploaded the day file and woke every other Mac.
         usages.retain(|u| {
             !self
                 .snapshots
                 .iter()
                 .filter(|s| s.origin.id == origin.id && s.day == day)
                 .flat_map(|s| &s.usages)
-                .any(|old| old.key() == u.key() && same_harness_observation(old, u))
+                .any(|old| {
+                    old.key() == u.key()
+                        && (same_harness_observation(old, u) || same_summary(old, u))
+                })
         });
         let primary = state
             .telemetry
@@ -772,6 +776,40 @@ fn same_harness_observation(old: &Summary, new: &Summary) -> bool {
         && new.breakdown.is_none()
         && (0..HARNESS_REFRESH).contains(&(b.t - a.t))
 }
+/// How long an unchanged non-Harness summary keeps its stored read time, so the day file is
+/// not rewritten and uploaded every 30 s for a new read time alone. Other Macs mark a source
+/// stale after 600 s: this plus the 30 s pass and iCloud's delivery stays well under that.
+/// This Mac's own window and displays use the live reading.
+const SUMMARY_REFRESH: i64 = 240;
+/// A packet stripped of what moves on every read without new information, for change checks:
+/// the read time, and the reset of a window that has not started yet. Codex reports such a
+/// window (100 % left) as resetting at "read time + window length", so its reset moved with
+/// every 30-second read and defeated both the day-file and local-cache checks.
+fn timeless(p: &mut Packet) {
+    for w in &mut p.w {
+        if w[1] > 0 && w[2] != 0 && (w[2] - p.t - w[1] * 60).abs() <= 2 {
+            w[2] = -1;
+        }
+    }
+    p.t = 0;
+}
+/// Whether `new` repeats the stored summary `old` (no call records) except for a recent
+/// read time.
+fn same_summary(old: &Summary, new: &Summary) -> bool {
+    if old.packet.p == crate::harness::PROVIDER
+        || old.harness_ledger.is_some()
+        || new.harness_ledger.is_some()
+        || !(0..SUMMARY_REFRESH).contains(&(new.packet.t - old.packet.t))
+    {
+        return false;
+    }
+    let bytes = |s: &Summary| {
+        let mut s = s.clone();
+        timeless(&mut s.packet);
+        serde_json::to_vec(&s).ok()
+    };
+    bytes(old).is_some_and(|a| bytes(new) == Some(a))
+}
 pub fn codex_total(state: &State, day: i64) -> Option<u64> {
     codex_period_total(state, day, 0)
 }
@@ -892,14 +930,19 @@ pub(crate) fn atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// The local cache restores the window quickly after a restart and keeps this Mac's call
 /// records. Writing its tens of megabytes on every 30-second pass, when typically only read
 /// times moved, is deferred: call records or the day changing still save at once.
+/// The day, every call-record set, and a digest of everything else except read times.
+type SaveKey = (i64, Vec<(i64, String, crate::harness::Ledger)>, [u8; 32]);
 #[derive(Clone)]
 struct Saved {
     at: std::time::Instant,
-    key: (i64, Vec<(i64, String, crate::harness::Ledger)>),
+    key: SaveKey,
 }
 impl Saved {
-    const INTERVAL: Duration = Duration::from_secs(600);
-    fn key(c: &Catalog) -> (i64, Vec<(i64, String, crate::harness::Ledger)>) {
+    /// Read times alone are persisted this often. Every 10 minutes rewrote and synced tens
+    /// of megabytes of unchanged records (about 7 GB of writes a day); any other change,
+    /// including a new number, is still saved on the same pass.
+    const INTERVAL: Duration = Duration::from_secs(3600);
+    fn key(c: &Catalog) -> SaveKey {
         let today = day_id((chrono::Utc::now() + chrono::Duration::hours(8)).date_naive());
         let ledgers = c
             .snapshots
@@ -912,9 +955,26 @@ impl Saved {
                 })
             })
             .collect();
-        (today, ledgers)
+        use sha2::Digest;
+        let mut rest = sha2::Sha256::new();
+        for s in &c.snapshots {
+            let mut s = s.clone();
+            // Display readings change every few minutes. The climate files in the iCloud folder
+            // keep them and are merged back on the next start, so they ride the interval too
+            // (each new reading saved the whole cache, about 4.6 GB of writes a day).
+            s.environment = None;
+            s.displays.clear();
+            for u in &mut s.usages {
+                u.harness_ledger = None;
+                timeless(&mut u.packet);
+            }
+            if let Ok(bytes) = serde_json::to_vec(&s) {
+                rest.update(bytes);
+            }
+        }
+        (today, ledgers, rest.finalize().into())
     }
-    fn due(&self, key: &(i64, Vec<(i64, String, crate::harness::Ledger)>)) -> bool {
+    fn due(&self, key: &SaveKey) -> bool {
         self.at.elapsed() >= Self::INTERVAL || self.key != *key
     }
 }
@@ -940,11 +1000,53 @@ fn load(root: &Path) -> Catalog {
 pub fn cached_harness(root: &Path) -> Vec<DeviceUsage> {
     load(root).harness()
 }
+/// The local cloud cache files `load` may read, in its order.
+const CLOUD_CACHES: &[&str] = &[
+    ".cloud-cache-v5.json",
+    ".cloud-cache-v4.json",
+    ".cloud-cache-v3.json",
+    ".cloud-cache-v2.json",
+    ".cloud-cache.json",
+];
+/// Identity stamps of the cloud cache files plus `extra` files under `root`: equal stamps
+/// mean `load` and anything derived from those files would read the same content again.
+pub(crate) fn cache_stamps(root: &Path, extra: &[&str]) -> Vec<Option<Stamp>> {
+    CLOUD_CACHES
+        .iter()
+        .chain(extra)
+        .map(|name| stamp(&root.join(name)))
+        .collect()
+}
 pub fn codex_historical_week_used(root: &Path, identity: &Identity, day: i64) -> Option<i64> {
     if !identity.verified || !identity.valid() || !valid_day(day) {
         return None;
     }
-    load(root)
+    // Asked after every Codex read; the cache it parses is tens of megabytes and changes
+    // far less often. Remember the answer per cache content, account and day.
+    type Key = (PathBuf, Vec<Option<Stamp>>, String, i64);
+    type Memo = std::sync::Mutex<Option<(Key, Option<i64>)>>;
+    static MEMO: std::sync::OnceLock<Memo> = std::sync::OnceLock::new();
+    let key = (
+        root.to_owned(),
+        cache_stamps(root, &[]),
+        identity.key.clone(),
+        day,
+    );
+    let memo = MEMO.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(memo) = memo.lock()
+        && let Some((old, value)) = memo.as_ref()
+        && *old == key
+    {
+        return *value;
+    }
+    let value = historical_week_used(&load(root), identity, day);
+    if let Ok(mut memo) = memo.lock() {
+        *memo = Some((key, value));
+    }
+    value
+}
+fn historical_week_used(catalog: &Catalog, identity: &Identity, day: i64) -> Option<i64> {
+    catalog
         .snapshots
         .iter()
         .filter(|s| s.day == day)
@@ -1590,6 +1692,9 @@ pub fn spawn(root: PathBuf, events: Events) -> tokio::sync::mpsc::UnboundedSende
                 }
                 result=async {job.as_mut().unwrap().await},if job.is_some()=> {
                     job=None;
+                    // This pass's own writes changed the folder; they need no second pass.
+                    // Another Mac's change during the pass waits for the 30 s timer.
+                    if let Some(folder)=settings.folder.as_ref() {seen=Some(fingerprint(folder));}
                     if let Ok((next,result,harness,mark))=result {
                         catalog=next;
                         if mark.is_some() {saved=mark;}
@@ -2701,6 +2806,59 @@ mod tests {
         assert!(!same_harness_observation(&codex, &codex));
     }
     #[test]
+    fn an_unchanged_summary_keeps_its_read_time_for_four_minutes() {
+        let old = summary("1111111111111111", "a@example.test", usage::now() - 400, 10);
+        let at = |dt: i64| {
+            let mut s = old.clone();
+            s.packet.t += dt;
+            s
+        };
+        assert!(same_summary(&old, &at(0)));
+        assert!(same_summary(&old, &at(SUMMARY_REFRESH - 1)));
+        assert!(!same_summary(&old, &at(SUMMARY_REFRESH)));
+        assert!(!same_summary(&old, &at(-1)));
+        // Any other change is published at once.
+        let newer = summary("1111111111111111", "a@example.test", usage::now() - 390, 11);
+        assert!(!same_summary(&old, &newer));
+        let harness =
+            Summary::from_reading(&crate::harness::test_reading("1111111111111111", 1)).unwrap();
+        assert!(!same_summary(&harness, &harness));
+    }
+    #[test]
+    fn an_unstarted_window_reset_moving_with_the_read_time_is_not_a_change() {
+        // Codex reports an unused window as resetting one window length after each read.
+        let mut old = summary("1111111111111111", "a@example.test", usage::now() - 400, 10);
+        let t = old.packet.t;
+        old.packet.w[0] = [1000, 300, t + 18000];
+        old.packet.w[1] = [1000, 10080, t + 604_800];
+        let read = |dt: i64, jitter: i64| {
+            let mut s = old.clone();
+            s.packet.t += dt;
+            s.packet.w[0][2] += dt + jitter;
+            s.packet.w[1][2] += dt;
+            s
+        };
+        assert!(same_summary(&old, &read(30, 0)));
+        assert!(same_summary(&old, &read(51, 1)));
+        let mut c = Catalog::default();
+        c.merge(snap("1111111111111111", vec![old.clone()]));
+        let mut next = Catalog::default();
+        next.merge(snap("1111111111111111", vec![read(30, 0)]));
+        assert_eq!(Saved::key(&c), Saved::key(&next));
+        // The window starting (a fixed reset, less left) or a fixed reset moving is a change.
+        let mut started = read(30, 0);
+        started.packet.w[0] = [990, 300, t + 17000];
+        assert!(!same_summary(&old, &started));
+        let mut fixed = old.clone();
+        fixed.packet.w[0] = [700, 300, t + 9000];
+        fixed.packet.w[1] = [-1, 0, 0];
+        let mut moved = fixed.clone();
+        moved.packet.t += 30;
+        assert!(same_summary(&fixed, &moved));
+        moved.packet.w[0][2] += 600;
+        assert!(!same_summary(&fixed, &moved));
+    }
+    #[test]
     fn plugin_counts_are_shared_once_and_call_records_stop_after_the_switch() {
         let temp =
             std::env::temp_dir().join(format!("homecraft-meter-{:016x}", rand::random::<u64>()));
@@ -2789,6 +2947,32 @@ mod tests {
         let mut next_day = Saved::key(&c);
         next_day.0 += 1;
         assert!(saved.due(&next_day));
+        // A changed number is saved at once; a newer read time alone waits for the interval.
+        let mut codex = c.clone();
+        codex.merge(snap(
+            "1111111111111111",
+            vec![summary(
+                "1111111111111111",
+                "a@example.test",
+                usage::now(),
+                10,
+            )],
+        ));
+        assert!(saved.due(&Saved::key(&codex)));
+        let codex_saved = Saved {
+            at: std::time::Instant::now(),
+            key: Saved::key(&codex),
+        };
+        let mut later = codex.clone();
+        later.snapshots[0]
+            .usages
+            .iter_mut()
+            .filter(|u| u.packet.p == 0)
+            .for_each(|u| u.packet.t += 120);
+        assert!(!codex_saved.due(&Saved::key(&later)));
+        let mut reading = later.clone();
+        reading.snapshots[0].environment = Some(display("EPaper_TEST", usage::now(), 21.5));
+        assert!(!codex_saved.due(&Saved::key(&reading)));
         let old = Saved {
             at: std::time::Instant::now() - Saved::INTERVAL,
             key: Saved::key(&c),

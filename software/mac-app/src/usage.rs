@@ -458,10 +458,21 @@ async fn codex(root: &Path) -> Reading {
         },
     };
     // A login change during the two reads must never attach another account's usage.
-    let after = rpc
-        .request("account/read", Some(json!({"refreshToken":false})))
-        .await
-        .ok();
+    let mut after = None;
+    for _ in 0..2 {
+        after = rpc
+            .request("account/read", Some(json!({"refreshToken":false})))
+            .await
+            .ok();
+        if after.is_some() || before.is_none() {
+            break;
+        }
+    }
+    if before.is_some() != after.is_some() {
+        // One of the two reads failed: the account cannot be confirmed, but it did not
+        // necessarily change (this was reported as a switch).
+        return empty(0, 5, "Codex 账号读取未完成，请稍后刷新");
+    }
     let final_identity = crate::account::Identity::from_official(after.as_ref(), root);
     if identity != final_identity {
         return empty(0, 5, "Codex 账号已切换，请重新刷新");

@@ -1,6 +1,6 @@
 [package]
 name = "epaper-ble"
-version = "0.3.7"
+version = "0.3.8"
 edition = "2024"
 description = "HomeCraft macOS connected home companion"
 

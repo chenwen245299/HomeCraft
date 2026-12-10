@@ -304,8 +304,13 @@ pub fn spawn(
         };
         publish(&items, "");
         let mut seen = None;
-        let mut written = None::<Vec<u8>>;
-        let mut timer = tokio::time::interval(Duration::from_secs(3));
+        // This Mac's partition as last written, and the folder it was written to.
+        let mut written = None::<(PathBuf, Vec<u8>)>;
+        // Items changed since the partition was last written (or a write failed).
+        let mut unsaved = true;
+        // Local edits are handled at once; the timer only looks for other Macs' changes,
+        // which iCloud Drive delivers after several seconds anyway (it ran every 3 s).
+        let mut timer = tokio::time::interval(Duration::from_secs(10));
         loop {
             let mut changed = false;
             tokio::select! {
@@ -370,21 +375,28 @@ pub fn spawn(
                 note = "iCloud Drive".into();
             }
             changed |= prune(&mut items, now_ms());
+            unsaved |= changed;
             if changed {
                 let bytes = encode(&origin, &items);
                 let _ = crate::cloud::atomic(&local, &bytes);
                 publish(&items, &note);
             }
-            if let Some(dir) = &dir {
+            if let Some(dir) = &dir
+                && !origin.is_empty()
+                && (unsaved || written.as_ref().is_none_or(|(at, _)| at != dir))
+            {
                 let bytes = encode(&origin, &items);
-                if written.as_ref() != Some(&bytes) && !origin.is_empty() {
-                    let path = dir.join(format!("todos-{origin}.json"));
-                    if epaper_macos::coordinated(&path, true, |p| crate::cloud::atomic(p, &bytes))
+                let path = dir.join(format!("todos-{origin}.json"));
+                // After a launch the partition usually holds these bytes already; rewriting
+                // it made every other Mac read it again.
+                let current = written.is_none() && fs::read(&path).is_ok_and(|b| b == bytes);
+                if current
+                    || epaper_macos::coordinated(&path, true, |p| crate::cloud::atomic(p, &bytes))
                         .is_ok()
-                    {
-                        written = Some(bytes);
-                        seen = None;
-                    }
+                {
+                    written = Some((dir.clone(), bytes));
+                    unsaved = false;
+                    seen = None;
                 }
             }
         }

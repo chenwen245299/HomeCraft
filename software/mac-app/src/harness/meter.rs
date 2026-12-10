@@ -249,8 +249,11 @@ pub fn evaluate(
         return false;
     };
     let first = day_id(first);
-    // Days fully recorded everywhere, not compared yet.
-    let due = |d: i64| d >= first && d < complete && d < day_id(today);
+    // Days fully recorded everywhere, not compared yet. The union below keeps only calls of
+    // the current week and month: an older day would compare against nothing and record a
+    // false disagreement that holds the switch back for a week.
+    let covered = day_id(super::ledger::first(today));
+    let due = |d: i64| d >= first && d >= covered && d < complete && d < day_id(today);
     let mut days = (0..40)
         .map(|n| day_id(today - chrono::Duration::days(n)))
         .filter(|d| due(*d) && !switch.checked.contains_key(d))
@@ -475,6 +478,32 @@ mod tests {
         assert!(!switch.frozen.contains_key(&20261202));
         // Nothing is compared again.
         assert!(!evaluate(today, &ledgers, &sources, &mut switch));
+    }
+
+    #[test]
+    fn days_before_the_records_window_are_not_compared() {
+        let a = "1111111111111111";
+        // Thursday Dec 3: the records cover Monday Nov 30 onward, not Sunday Nov 29.
+        let today = day(20261203);
+        let ledgers = vec![(a.to_string(), ledger(a, 20261203, &[(20261202, 100)]))];
+        let mut sources = BTreeMap::new();
+        sources.insert(
+            a.to_string(),
+            source(
+                a,
+                millis(20261127, 9),
+                20261203,
+                &[(20261129, [40, 1, 0, 1]), (20261202, [100, 1, 0, 1])],
+            ),
+        );
+        let mut switch = Switch {
+            version: 1,
+            ..Default::default()
+        };
+        assert!(evaluate(today, &ledgers, &sources, &mut switch));
+        assert!(!switch.checked.contains_key(&20261129));
+        assert!(switch.checked[&20261202].ok);
+        assert!(switch.active());
     }
 
     #[test]

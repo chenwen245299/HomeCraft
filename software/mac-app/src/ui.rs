@@ -37,6 +37,9 @@ struct App {
     updater: crate::update::Updater,
     background: bool,
     last_login_check: std::time::Instant,
+    /// A login-item query in flight. SMAppService answers over XPC in about 100 ms; asked
+    /// every 5 s on the main thread it stalled the window and woke the hidden App.
+    login_check: Option<mpsc::Receiver<epaper_macos::LoginItemStatus>>,
     state: Shared,
     view: crate::view_state::Cache,
     tx: UnboundedSender<Command>,
@@ -85,10 +88,7 @@ impl App {
             .filter(|p| p.validate())
             .unwrap_or_default();
         let auto_connect = options.auto_connect || prefs.auto_connect;
-        let mut home = Home::new(&ctx, prefs);
-        if !options.preview {
-            home.login_item = epaper_macos::login_item_status();
-        }
+        let home = Home::new(&ctx, prefs);
         let repaint = ctx.clone();
         let updater = crate::update::Updater::new(
             home.prefs.updates,
@@ -170,10 +170,11 @@ impl App {
             .control
             .map(|dir| Control::start(&dir, ctx.clone()))
             .transpose()?;
-        Ok(Self {
+        let mut app = Self {
             updater,
             background: options.background,
             last_login_check: std::time::Instant::now(),
+            login_check: None,
             state,
             view,
             tx,
@@ -193,7 +194,52 @@ impl App {
             native_visible: true,
             preview: options.preview,
             pending_input: Vec::new(),
-        })
+        };
+        app.check_login_item(&ctx);
+        Ok(app)
+    }
+    /// Asks for the login-item state off the main thread; `logic` picks the answer up.
+    fn check_login_item(&mut self, ctx: &egui::Context) {
+        if self.preview || self.login_check.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let wake = ctx.clone();
+        if std::thread::Builder::new()
+            .name("login-item".into())
+            .spawn(move || {
+                let _ = tx.send(epaper_macos::login_item_status());
+                wake.request_repaint();
+            })
+            .is_ok()
+        {
+            self.login_check = Some(rx);
+        }
+        self.last_login_check = std::time::Instant::now();
+    }
+    /// When the window next needs a frame without any new event. Hidden, only a due
+    /// automatic update check; shown, the next wall-clock minute for the HH:MM labels.
+    /// Data changes, menu actions and input all request their own frame.
+    fn idle_repaint(&self) -> Option<std::time::Duration> {
+        use std::time::Duration;
+        if self.updater.status.busy() {
+            return Some(Duration::from_millis(150));
+        }
+        if self.preview {
+            return None;
+        }
+        let update = self.updater.next_check();
+        if !self.native_visible {
+            return update;
+        }
+        let second = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let minute = Duration::from_secs(60)
+            .saturating_sub(Duration::from_secs(second.as_secs() % 60))
+            .saturating_sub(Duration::from_nanos(u64::from(second.subsec_nanos())))
+            + Duration::from_millis(50);
+        Some(update.map_or(minute, |u| u.min(minute)))
     }
     fn send(&self, c: Command) {
         if !self.preview {
@@ -390,6 +436,9 @@ impl App {
                 }
             }
             Intent::SetLoginItem(enabled) => {
+                // An answer still in flight predates this change.
+                self.login_check = None;
+                self.last_login_check = std::time::Instant::now();
                 let result = if self.preview {
                     Ok(if enabled {
                         epaper_macos::LoginItemStatus::Enabled
@@ -640,9 +689,27 @@ impl eframe::App for App {
             }
             self.activated = true;
         }
-        if !self.preview && self.last_login_check.elapsed() >= std::time::Duration::from_secs(5) {
-            self.last_login_check = std::time::Instant::now();
-            self.home.login_item = epaper_macos::login_item_status();
+        self.native_visible = frame
+            .winit_window()
+            .and_then(|w| w.is_visible())
+            .unwrap_or(true);
+        if let Some(rx) = &self.login_check {
+            match rx.try_recv() {
+                Ok(status) => {
+                    self.home.login_item = status;
+                    self.login_check = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.login_check = None,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        // The state is shown only in Settings; the user may change it in System Settings.
+        if self.native_visible
+            && self.home.sheet == crate::home::model::Sheet::Settings
+            && self.last_login_check.elapsed() >= std::time::Duration::from_secs(5)
+        {
+            self.check_login_item(ctx);
+            ctx.request_repaint_after(std::time::Duration::from_secs(5));
         }
         self.updater.tick();
         self.home.updates = self.updater.status.clone();
@@ -653,15 +720,9 @@ impl eframe::App for App {
         if self.home.sheet == crate::home::model::Sheet::Update {
             self.updater.show = false;
         }
-        if self.updater.status.busy() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(150));
-        } else if !self.preview {
-            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        if let Some(wait) = self.idle_repaint() {
+            ctx.request_repaint_after(wait);
         }
-        self.native_visible = frame
-            .winit_window()
-            .and_then(|w| w.is_visible())
-            .unwrap_or(true);
         let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
         // AppKit may relayout its titlebar after setFrame. Do not move native views
         // again on every data repaint; only update when the window geometry changes.

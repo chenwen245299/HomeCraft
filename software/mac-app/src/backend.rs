@@ -189,6 +189,14 @@ impl Events {
         let _ = self.view_changed.try_send(());
         // The view worker requests a repaint after publishing the completed snapshot.
     }
+    /// Like `update`, but wakes the view worker only when `f` reports a change. Each wake
+    /// copies and resolves the whole state; periodic housekeeping mostly changes nothing.
+    pub fn update_if(&self, f: impl FnOnce(&mut State) -> bool) {
+        let changed = self.state.lock().map(|mut s| f(&mut s)).unwrap_or(false);
+        if changed {
+            let _ = self.view_changed.try_send(());
+        }
+    }
     fn log(&self, message: &str) {
         self.update(|s| {
             s.status = message.into();
@@ -981,7 +989,8 @@ pub async fn worker(
                     // between periodic saves, only when more than the read times changed.
                     if let Some(devices) = devices
                         && device_cache.as_ref().is_none_or(|(at, old)| {
-                            at.elapsed() >= Duration::from_secs(600)
+                            // Read times alone: hourly (cloud::Saved explains why).
+                            at.elapsed() >= Duration::from_secs(3600)
                                 || !crate::harness::same_except_time(old, &devices)
                         })
                     {
@@ -1866,22 +1875,18 @@ pub async fn worker(
                     }
                 }
                 if needs_sync {
-                    let r = events
-                        .state
-                        .lock()
-                        .map(|s| crate::hub::readings(&s))
+                    // Copy under the lock, resolve outside it: resolving every Mac's records
+                    // while holding the state stalled the window and the view worker.
+                    let captured = events.state.lock().map(|s| s.clone()).ok();
+                    let (r, harness) = captured
+                        .map(|s| (crate::hub::readings(&s), s.harness_devices))
                         .unwrap_or_default();
                     let mut sent = false;
                     for reading in &r {
                         if reading.packet.p >= 3 && !l.profiles_supported {
                             continue;
                         }
-                        let effective = events
-                            .state
-                            .lock()
-                            .ok()
-                            .map(|s| crate::harness::effective(reading, &s.harness_devices))
-                            .unwrap_or_else(|| reading.clone());
+                        let effective = crate::harness::effective(reading, &harness);
                         sequence = Some(l.send_reading(&effective).await?);
                         sent = true;
                     }

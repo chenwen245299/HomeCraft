@@ -20,6 +20,8 @@ void audio_output_init(void)
 {
     gpio_config_t pa={.pin_bit_mask=1ULL<<39,.mode=GPIO_MODE_OUTPUT};
     gpio_config(&pa);gpio_set_level(39,0);
+    // Light sleep floats unlisted pins (IDF's GPIO reset workaround): keep the amplifier switched off.
+    gpio_sleep_sel_dis(39);
 }
 static esp_err_t create_output(void)
 {

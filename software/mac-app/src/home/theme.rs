@@ -345,6 +345,37 @@ pub fn install(ctx: &egui::Context) {
     ctx.set_style_of(egui::Theme::Dark, style);
 }
 
+/// egui's busy spinner, redrawn about 15 times a second. egui's own asks for a new frame on
+/// every display refresh (60–120 Hz) for as long as it is shown, e.g. through each automatic
+/// usage refresh, which kept the GPU and CPU busy for a purely decorative turn.
+pub fn spinner(ui: &mut egui::Ui, size: f32) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::new(egui::WidgetType::ProgressIndicator));
+    spinner_at(ui, rect, ui.visuals().strong_text_color());
+    response
+}
+pub fn spinner_at(ui: &egui::Ui, rect: egui::Rect, color: Color32) {
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_millis(66));
+    let radius = (rect.height().min(rect.width()) / 2.0) - 2.0;
+    let n = (radius.round() as u32).clamp(8, 128);
+    let time = ui.input(|i| i.time);
+    let start = time * std::f64::consts::TAU;
+    let end = start + 240f64.to_radians() * time.sin();
+    let points: Vec<egui::Pos2> = (0..n)
+        .map(|i| {
+            let angle = start + (end - start) * f64::from(i) / f64::from(n);
+            let (sin, cos) = angle.sin_cos();
+            rect.center() + radius * egui::vec2(cos as f32, sin as f32)
+        })
+        .collect();
+    ui.painter()
+        .add(egui::Shape::line(points, egui::Stroke::new(3.0, color)));
+}
+
 /// Original procedural seaside wallpaper. Generated once, no Apple image assets.
 pub fn wallpaper(ctx: &egui::Context, dusk: bool) -> (egui::TextureHandle, egui::TextureHandle) {
     let (w, h) = (480usize, 360usize);

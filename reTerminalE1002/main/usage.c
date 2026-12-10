@@ -317,41 +317,6 @@ const char *usage_record_name(provider_id_t p,const usage_record_t *r)
     return p>=3 && r->name[0]?r->name:usage_provider_name(p);
 }
 
-static int overview_score(const usage_record_t *r,unsigned p,int day,int64_t now)
-{
-    if(!r->configured || (!r->has_data && p>=3)) return -1;
-    int64_t age=now-r->fetched_at;
-    if(age>86400 || age<0) return -1;
-    bool daily=r->has_data && r->token_day==day && r->daily_tokens>=0;
-    bool quota=r->has_data && r->windows[0].remaining_tenths>=0;
-    bool balance=r->has_data && r->balance_available;
-    bool period=r->has_data && ((r->token_week==usage_week_start(day) && r->weekly_tokens>=0) || (r->token_month==usage_month_start(day) && r->monthly_tokens>=0));
-    bool yesterday=r->has_data && p==PROVIDER_CODEX && r->yesterday_day==usage_previous_day(day) &&
-        (r->yesterday_tokens>=0 || r->yesterday_week_used_tenths>=0);
-    if(!daily && !quota && !balance && !period && !yesterday) return -1;
-    int score=quota?6000:(daily && r->daily_tokens>0?5000:(balance?3000:1000));
-    if(quota && r->windows[0].remaining_tenths<=200) score=20000+1000-r->windows[0].remaining_tenths;
-    if(daily && r->daily_tokens>0) score+=500;
-    if(r->status!=USAGE_OK || age>900) score-=25000;
-    return score;
-}
-
-unsigned usage_overview_select(const usage_record_t *r,unsigned count,int day,int64_t now,unsigned *out,unsigned capacity)
-{
-    unsigned used=0;
-    for(unsigned p=0;p<count;++p) {
-        int score=overview_score(&r[p],p,day,now);
-        if(score==-1) continue;
-        unsigned pos=0;
-        while(pos<used && overview_score(&r[out[pos]],out[pos],day,now)>=score) ++pos;
-        if(pos>=capacity) continue;
-        if(used<capacity) ++used;
-        for(unsigned j=used-1;j>pos;--j) out[j]=out[j-1];
-        out[pos]=p;
-    }
-    return used;
-}
-
 const char *usage_status_text(usage_status_t status)
 {
     static const char *names[] = {"未配置", "等待联网", "已同步", "登录已过期", "接口限流", "网络错误", "接口数据异常", "访问受限"};

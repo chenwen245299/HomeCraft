@@ -370,9 +370,12 @@ pub fn spawn(root: PathBuf, events: crate::backend::Events) -> tokio::task::Join
             }
             let cities = settings.cities();
             if !settings.enabled {
-                events.update(|s| {
+                events.update_if(|s| {
+                    let changed =
+                        s.weather.iter().any(Option::is_some) || s.weather_notice != "天气已关闭";
                     s.weather = [None, None];
                     s.weather_notice = "天气已关闭".into();
+                    changed
                 });
             } else {
                 for (slot, city) in cities.iter().enumerate() {
@@ -397,18 +400,21 @@ pub fn spawn(root: PathBuf, events: crate::backend::Events) -> tokio::task::Join
                     }
                 }
                 if cities.len() < 2 {
-                    events.update(|s| s.weather[1] = None);
+                    events.update_if(|s| s.weather[1].take().is_some());
                 }
             }
             // Never keep showing an expired summary; displays clear it on the next sync.
             let now = crate::usage::now();
-            events.update(|s| {
+            events.update_if(|s| {
+                let mut changed = false;
                 for slot in &mut s.weather {
                     if slot.as_ref().is_some_and(|w| !w.fresh(now)) {
                         *slot = None;
                         s.weather_notice = "天气已过期，等待重新获取".into();
+                        changed = true;
                     }
                 }
+                changed
             });
             tokio::time::sleep(Duration::from_secs(15)).await;
         }

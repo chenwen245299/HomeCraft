@@ -26,6 +26,11 @@ int main(int argc,char **argv){
   // Not in the bundled list: the whole poem falls back to the regular face.
   snprintf(s.poem.title,sizeof(s.poem.title),"登鹳雀楼");snprintf(s.poem.author,sizeof(s.poem.author),"唐 · 王之涣");
   snprintf(s.poem.lines[0],sizeof(s.poem.lines[0]),"白日依山尽，黄河入海流。");snprintf(s.poem.lines[1],sizeof(s.poem.lines[1]),"欲穷千里目，更上一层楼。");}
+ if(!strcmp(scenario,"failed")){
+  for(unsigned i=0;i<3;++i){const unsigned providers[]={0,3,4};usage_record_t *r=&s.usage[providers[i]];
+   usage_record_t error;usage_record_init(&error);error.configured=true;error.status=USAGE_NETWORK_ERROR;error.fetched_at=s.now+1;
+   assert(usage_display_update(r,&error));}
+ }
  if(!strcmp(scenario,"details"))s.page=HOMECRAFT_PAGE_USAGE;
  if(!strcmp(scenario,"privacy"))s.privacy=true;
  if(!strcmp(scenario,"expired")){s.weather[0].fetched_at=s.now-21601;s.weather[1].fetched_at=s.now-7300;

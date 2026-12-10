@@ -65,6 +65,30 @@ int main(void)
     // Aborted/retried shutdown can be requested again, and a very short tap stays a tap.
     for(unsigned ms=8600;ms<11620;ms+=10)assert(power_button_update(&power,true,ms)==GESTURE_NONE);
     assert(power_button_update(&power,true,11620)==GESTURE_SHUTDOWN);
+    // Both PWR edges in one PMU read: the click is replayed, not lost.
+    {
+        power_button_t p={0};gesture_t out[3];
+        assert(power_button_update(&p,false,900)==GESTURE_NONE);
+        assert(power_button_replay(&p,false,900,1000,out)==0);
+        assert(power_button_update(&p,false,1000)==GESTURE_NONE&&!p.button.down&&p.button.clicks==1);
+        for(unsigned ms=1100;ms<1380;ms+=100)assert(power_button_update(&p,false,ms)==GESTURE_NONE);
+        assert(power_button_update(&p,false,1400)==GESTURE_SINGLE);
+        // Two short clicks, each within one 100 ms read: a double click.
+        p=(power_button_t){0};
+        assert(power_button_update(&p,false,900)==GESTURE_NONE);
+        assert(power_button_replay(&p,false,900,1000,out)==0);power_button_update(&p,false,1000);
+        assert(power_button_replay(&p,false,1000,1100,out)==0);power_button_update(&p,false,1100);
+        assert(power_button_update(&p,false,1500)==GESTURE_DOUBLE);
+        // Released and pressed again while held: the release counts, the key ends down.
+        p=(power_button_t){0};
+        for(unsigned ms=0;ms<=900;ms+=100)power_button_update(&p,true,ms);
+        assert(p.button.down);
+        assert(power_button_replay(&p,true,900,1000,out)==0);
+        assert(power_button_update(&p,true,1000)==GESTURE_NONE&&p.button.down);
+        // Too close to the previous update: nothing replayed.
+        p=(power_button_t){0};power_button_update(&p,false,990);
+        assert(power_button_replay(&p,false,990,1000,out)==0&&!p.button.raw_down);
+    }
     power=(power_button_t){0};
     for(unsigned ms=0;ms<80;ms+=10)assert(power_button_update(&power,true,ms)==GESTURE_NONE);
     for(unsigned ms=80;ms<500;ms+=10)assert(power_button_update(&power,false,ms)==GESTURE_NONE);

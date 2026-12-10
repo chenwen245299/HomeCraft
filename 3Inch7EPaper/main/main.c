@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include "driver/gpio.h"
 #include "driver/usb_serial_jtag.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -14,6 +15,7 @@
 #include "esp_app_desc.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "board.h"
 #include "power_events.h"
@@ -59,7 +61,8 @@ static void power_trace_add(const power_status_t *power,bool shown,uint64_t at_m
 static void usb_input_task(void *unused)
 {
     (void)unused;
-    enum { LINE_CAPACITY = 33024 };
+    // Longest accepted line: a Wi-Fi-only EPAPER_CONFIG (≤1 KB JSON) plus its prefix.
+    enum { LINE_CAPACITY = 1088 };
     char *line = malloc(LINE_CAPACITY);
     assert(line);
     size_t used = 0;
@@ -72,8 +75,9 @@ static void usb_input_task(void *unused)
             if (ch == '\n') {
                 line[used] = 0;
                 quota_snapshot_t q;
-                if (!overflow && strncmp(line, "EPAPER_CONFIG ", 14) == 0) {
-                    esp_err_t result = network_apply_config_json(line + 14);
+                if (strncmp(line, "EPAPER_CONFIG ", 14) == 0) {
+                    // An oversized line (e.g. an old tool still sending account tokens) is refused, not ignored.
+                    esp_err_t result = overflow ? ESP_ERR_INVALID_SIZE : network_apply_config_json(line + 14);
                     memset(line, 0, used);
                     printf("EPAPER_CONFIG_ACK %d\n", result);
                 } else if (!overflow && quota_parse(line, &q)) {
@@ -196,12 +200,39 @@ static void emit_key(unsigned key, gesture_t gesture)
         ESP_LOGW(TAG, "Input queue full");
 }
 
+// BOOT going low stops its interrupt and wakes the input task (and the chip from light sleep).
+static SemaphoreHandle_t boot_wake;
+static void boot_isr(void *arg)
+{
+    (void)arg; gpio_intr_disable(GPIO_NUM_0);
+    BaseType_t woken=pdFALSE; if(boot_wake)xSemaphoreGiveFromISR(boot_wake,&woken);
+    portYIELD_FROM_ISR(woken);
+}
+static bool boot_wake_init(void)
+{
+    gpio_config_t pin={.pin_bit_mask=1ULL<<GPIO_NUM_0,.mode=GPIO_MODE_INPUT,.pull_up_en=GPIO_PULLUP_ENABLE};
+    boot_wake=xSemaphoreCreateBinary();
+    if(!boot_wake || gpio_config(&pin)!=ESP_OK || gpio_set_intr_type(GPIO_NUM_0,GPIO_INTR_LOW_LEVEL)!=ESP_OK ||
+       gpio_wakeup_enable(GPIO_NUM_0,GPIO_INTR_LOW_LEVEL)!=ESP_OK || esp_sleep_enable_gpio_wakeup()!=ESP_OK)return false;
+    esp_err_t err=gpio_install_isr_service(0);
+    if(err!=ESP_OK && err!=ESP_ERR_INVALID_STATE)return false; // Already installed is fine.
+    return gpio_isr_handler_add(GPIO_NUM_0,boot_isr,NULL)==ESP_OK;
+}
+static bool key_busy(const button_state_t *b) { return b->raw_down || b->down || b->clicks; }
+
 static void hardware_input_task(void *unused)
 {
     (void)unused;
     button_state_t boot = {0};
     power_button_t power = {0};
     bool power_down = false;
+    // Keys used to be scanned every 10 ms, each time with a PMU I²C read, which kept the chip
+    // out of light sleep. Idle, BOOT now wakes the task by interrupt and the PMU's latched key
+    // edges are read on the existing 100 ms power tick; 10 ms scanning resumes while a key is
+    // down or a click sequence is open, so the click/hold mappings are unchanged.
+    bool boot_irq=boot_wake_init();
+    if(!boot_irq)ESP_LOGW(TAG,"BOOT wake unavailable; keys stay on 10 ms scanning");
+    uint64_t next_power_key=0,power_key_ms=0;
     orientation_filter_t orientation = {0};
     telemetry_t t = {0};
     uint64_t next_sensor = 0, next_imu = 0, next_log = 0,next_power=0;
@@ -212,12 +243,23 @@ static void hardware_input_task(void *unused)
         emit_key(0, button_update_with_hold(&boot, board_boot_down(), now, 3000));
         if (power_key_available) {
             uint8_t irq = 0;
-            if (board_power_key_irq(&irq) == ESP_OK) {
+            // Any active key means 10 ms scanning; read the PMU on every pass then, as before.
+            bool read_key = !boot_irq || power_down || key_busy(&power.button) || key_busy(&boot) || now >= next_power_key;
+            if (read_key && board_power_key_irq(&irq) == ESP_OK) {
+                next_power_key = now + POWER_SOURCE_POLL_MS;
                 if (irq) printf("EPAPER_PWR_IRQ 0x%02x\n", irq);
-                if (irq & 0x02) power_down = true;
-                if (irq & 0x01) power_down = false;
-            } else { power_down=false;power=(power_button_t){0}; } // Never infer shutdown from a stale key state.
+                if ((irq & 0x03) == 0x03) {
+                    // Press and release both latched since the last read (a click shorter than the
+                    // idle interval): replay them in order with debounce-valid times instead of
+                    // letting them cancel out. Too close to the last update to replay: keep the state.
+                    gesture_t replayed[3];
+                    unsigned n = power_button_replay(&power, power_down, power_key_ms, now, replayed);
+                    for (unsigned i = 0; i < n; ++i) emit_key(1, replayed[i]);
+                } else if (irq & 0x02) power_down = true;
+                else if (irq & 0x01) power_down = false;
+            } else if (read_key) { power_down=false;power=(power_button_t){0}; } // Never infer shutdown from a stale key state.
             emit_key(1, power_button_update(&power, power_down, now));
+            power_key_ms = now;
         }
         if (now >= next_imu) {
             next_imu = now + IMU_SAMPLE_MS;
@@ -271,7 +313,20 @@ static void hardware_input_task(void *unused)
             environment_log_sample(t.temperature,t.humidity,t.sensor_valid,t.power.percent);
         }
         if(publish) {xQueueOverwrite(telemetry_queue, &t);energy_note_telemetry();}
-        vTaskDelay(pdMS_TO_TICKS(INPUT_POLL_MS));
+        if (!boot_irq || key_busy(&boot) || key_busy(&power.button) || power_down) {
+            vTaskDelay(pdMS_TO_TICKS(INPUT_POLL_MS));
+        } else {
+            // Idle: sleep until the next scheduled read (at most the 100 ms power tick) or BOOT.
+            uint64_t after = esp_timer_get_time() / 1000, next = next_power;
+            if (next_imu < next) next = next_imu;
+            if (next_sensor < next) next = next_sensor;
+            uint64_t wait = next > after ? next - after : 0;
+            if (wait > POWER_SOURCE_POLL_MS) wait = POWER_SOURCE_POLL_MS;
+            if (wait < INPUT_POLL_MS) wait = INPUT_POLL_MS;
+            xSemaphoreTake(boot_wake, 0); // A wake from the active phase is already handled.
+            gpio_intr_enable(GPIO_NUM_0);
+            xSemaphoreTake(boot_wake, pdMS_TO_TICKS(wait));
+        }
     }
 }
 
@@ -477,12 +532,16 @@ void app_main(void)
             if (network.ble_active != state.network.ble_active || network.ble_status != state.network.ble_status) urgent = true;
             if (network.data_mode != state.network.data_mode || network.ble_link != state.network.ble_link || network.data_pairing_open != state.network.data_pairing_open || network.data_enrollment != state.network.data_enrollment) urgent=true;
             if (network.setup_active != state.network.setup_active || network.connected != state.network.connected) urgent = true;
+            // A service's first data since boot is drawn at once; one that fails and recovers joins the
+            // usual 30-60 s batch (every recovery forced its own update within 2 s).
+            static bool seen_data[PROVIDER_COUNT];
             for (unsigned i = 0; i < PROVIDER_COUNT; ++i) {
                 if (network.providers[i].has_data &&
-                    (!state.network.providers[i].has_data ||
+                    (!seen_data[i] ||
                      (manual_refresh_waiting && network.providers[i].fetched_at != state.network.providers[i].fetched_at))) {
                     urgent = true; manual_refresh_waiting = false;
                 }
+                if (network.providers[i].has_data) seen_data[i] = true;
             }
             dirty = true;
         }
